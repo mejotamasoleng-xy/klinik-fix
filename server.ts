@@ -2158,10 +2158,11 @@ app.get('/api/sync/state', requireAuth, requireRole('klinik'), async (req, res) 
 
 app.get('/api/backup/export', requireAuth, requireRole('klinik'), async (_req, res) => {
   try {
-    const [snapshot, rawWbpRows, roomLogRows] = await Promise.all([
+    const [snapshot, rawWbpRows, roomLogRows, violationRows] = await Promise.all([
       buildFullSnapshot({ includeArchived: true, unlimited: true }),
       getAllWbp(),
       getAllRiwayatPindahKamar(null),
+      getAllPelanggaranWbp(null),
     ]);
     // Attach Kamar 11 notes exclusively inside backup export so full backups remain lossless
     const k11Map = new Map(
@@ -2183,9 +2184,10 @@ app.get('/api/backup/export', requireAuth, requireRole('klinik'), async (_req, r
       }),
     }));
     const roomLogsClient = roomLogRows.map(mapRoomLogToClient);
+    const violationsClient = violationRows.map(mapViolationToClient);
 
     res.json({
-      version: '2.2',
+      version: '2.3',
       app_name: 'Klinik Pratama Lapas Kelas IIB Dompu',
       exported_at: new Date().toISOString(),
       counts: {
@@ -2205,8 +2207,11 @@ app.get('/api/backup/export', requireAuth, requireRole('klinik'), async (_req, r
         observasi: snapshot.observasi.length,
         observasi_aktif: snapshot.observasi.filter((o: any) => !o.dihapus && o.status === 'aktif').length,
         observasi_selesai: snapshot.observasi.filter((o: any) => !o.dihapus && o.status === 'selesai').length,
+        observasi_dihapus: snapshot.observasi.filter((o: any) => Boolean(o.dihapus)).length,
         observasi_logs: snapshot.observasi_logs.length,
+        batches: Array.isArray(snapshot.pengaturan?.batches) ? snapshot.pengaturan.batches.length : 0,
         riwayat_pindah_kamar: roomLogsClient.length,
+        pelanggaran_wbp: violationsClient.length,
       },
       wbp: wbpWithNotes,
       kunjungan: snapshot.kunjungan,
@@ -2221,6 +2226,7 @@ app.get('/api/backup/export', requireAuth, requireRole('klinik'), async (_req, r
       observasi: snapshot.observasi,
       observasi_logs: snapshot.observasi_logs,
       riwayat_pindah_kamar: roomLogsClient,
+      pelanggaran_wbp: violationsClient,
     });
   } catch (error: any) {
     res.status(500).json({ error: error.message });
@@ -2327,6 +2333,25 @@ app.post('/api/backup/restore', requireAuth, requireRole('klinik'), async (req, 
           })
       : undefined;
 
+    const pelanggaranWbpRows: PelanggaranWbpInsert[] | undefined = Array.isArray(data.pelanggaran_wbp)
+      ? data.pelanggaran_wbp
+          .filter((v: any) => v && String(v.id || '').trim() && String(v.keterangan || '').trim())
+          .map((v: any) => {
+            const rawId = v.wbp_id || v.wbpId ? String(v.wbp_id ?? v.wbpId).trim() : null;
+            return {
+              id: String(v.id).trim(),
+              wbpId: rawId && wbpIdSet.has(rawId) ? rawId : null,
+              namaWbp: String(v.nama_wbp ?? v.namaWbp ?? '').trim() || 'WBP',
+              nik: String(v.nik ?? '').trim(),
+              tanggal: String(v.tanggal || '').trim(),
+              keterangan: String(v.keterangan).trim(),
+              petugas: String(v.petugas || 'kamtib').trim(),
+              dibuatPada: String(v.dibuat_pada ?? v.dibuatPada ?? new Date().toISOString()).trim(),
+              diubahPada: String(v.diubah_pada ?? v.diubahPada ?? '').trim(),
+            };
+          })
+      : undefined;
+
     const existingSettings = (await getSetting('app_settings')) as Record<string, any> | null;
     const incomingSettings = data.pengaturan && typeof data.pengaturan === 'object' ? data.pengaturan : {};
     const preservedHash =
@@ -2357,6 +2382,7 @@ app.post('/api/backup/restore', requireAuth, requireRole('klinik'), async (req, 
       observasi: observasiRows,
       observasiLogs: observasiLogRows,
       riwayatPindahKamar: riwayatPindahKamarRows,
+      pelanggaranWbp: pelanggaranWbpRows,
       hasCatatanKamar11InPayload,
     });
 

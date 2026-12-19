@@ -3300,7 +3300,12 @@ export class DataStore {
   // Comprehensive Full Backup Export & Restore (All Entities + Settings + Logs + Preferences)
   private readLocalPreferences() {
     if (typeof window === 'undefined') {
-      return { theme: 'light', signature_defaults: null as any, laporan_fields: null as any };
+      return {
+        theme: 'light',
+        signature_defaults: null as any,
+        kamtib_signature_defaults: null as any,
+        laporan_fields: null as any,
+      };
     }
     const theme = localStorage.getItem(STORAGE_KEYS.THEME) || 'light';
     let signature_defaults: any = null;
@@ -3310,6 +3315,13 @@ export class DataStore {
     } catch {
       signature_defaults = null;
     }
+    let kamtib_signature_defaults: any = null;
+    try {
+      const rawKamtibSig = localStorage.getItem('kamtib_dompu_signature_defaults_v1');
+      if (rawKamtibSig) kamtib_signature_defaults = JSON.parse(rawKamtibSig);
+    } catch {
+      kamtib_signature_defaults = null;
+    }
     let laporan_fields: any = null;
     try {
       const rawLap = localStorage.getItem('klinik_dompu_laporan_fields_v1');
@@ -3317,13 +3329,14 @@ export class DataStore {
     } catch {
       laporan_fields = null;
     }
-    return { theme, signature_defaults, laporan_fields };
+    return { theme, signature_defaults, kamtib_signature_defaults, laporan_fields };
   }
 
   public exportFullBackup(): string {
     const prefs = this.readLocalPreferences();
     const data = {
-      version: '2.2',
+      version: '2.3',
+      exported_source: 'local_offline',
       app_name: 'Klinik Pratama Lapas Kelas IIB Dompu',
       exported_at: new Date().toISOString(),
       counts: {
@@ -3343,7 +3356,9 @@ export class DataStore {
         observasi: this.observasiList.length,
         observasi_aktif: this.observasiList.filter((o) => !o.dihapus && o.status === 'aktif').length,
         observasi_selesai: this.observasiList.filter((o) => !o.dihapus && o.status === 'selesai').length,
+        observasi_dihapus: this.observasiList.filter((o) => Boolean(o.dihapus)).length,
         observasi_logs: this.observasiLogsList.length,
+        batches: Array.isArray(this.pengaturan?.batches) ? this.pengaturan.batches.length : 0,
       },
       wbp: this.wbpList,
       kunjungan: this.kunjunganList,
@@ -3368,6 +3383,7 @@ export class DataStore {
       const res = await this.apiFetch('/api/backup/export');
       if (res.ok) {
         const serverBackup = await res.json();
+        serverBackup.exported_source = 'cloudsql';
         serverBackup.preferences = prefs;
         return JSON.stringify(serverBackup, null, 2);
       }
@@ -3459,6 +3475,13 @@ export class DataStore {
           );
           window.dispatchEvent(new CustomEvent('klinik:signature-defaults-updated'));
         }
+        if (data.preferences?.kamtib_signature_defaults) {
+          localStorage.setItem(
+            'kamtib_dompu_signature_defaults_v1',
+            JSON.stringify(data.preferences.kamtib_signature_defaults)
+          );
+          window.dispatchEvent(new CustomEvent('kamtib:signature-defaults-updated'));
+        }
         if (data.preferences?.laporan_fields && typeof data.preferences.laporan_fields === 'object') {
           localStorage.setItem(
             'klinik_dompu_laporan_fields_v1',
@@ -3489,6 +3512,9 @@ export class DataStore {
           observasi_logs: this.observasiLogsList,
           ...(Array.isArray(data.riwayat_pindah_kamar)
             ? { riwayat_pindah_kamar: data.riwayat_pindah_kamar }
+            : {}),
+          ...(Array.isArray(data.pelanggaran_wbp)
+            ? { pelanggaran_wbp: data.pelanggaran_wbp }
             : {}),
         };
         await this.enqueueBatchWrite(async () => {

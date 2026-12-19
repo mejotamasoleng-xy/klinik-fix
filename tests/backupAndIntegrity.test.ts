@@ -311,7 +311,7 @@ describe('Klinik settings, DailyInput room lock, SIDB & cascade integrity', () =
           kendala_bpjs: '',
           dasar_pbi: '',
           sumber_update: 'SIDB',
-          terakhir_diperbarui: '2026-12-20T00:00:00.000Z',
+          terakhir_diperbarui: '2099-01-01T00:00:00.000Z',
         },
       ],
       true
@@ -489,4 +489,185 @@ describe('Klinik settings, DailyInput room lock, SIDB & cascade integrity', () =
     assert.equal(ds.getStokMutasiList().length, 0);
   });
 });
+
+describe('v2.3 unified full-system backup & restore', () => {
+  it('creates a 16-sheet Excel workbook and round-trips BATCH_BPJS, PELANGGARAN_WBP, observasi dihapus, and kamtib_signature_defaults', () => {
+    const wb = buildComprehensiveBackupWorkbook({
+      version: '2.3',
+      exported_at: '2026-12-19T08:00:00.000Z',
+      wbp: [
+        {
+          id: 'wbp-v23-1',
+          no: 1,
+          nik: '5205010101900555',
+          nama: 'DEDI TEST',
+          jenis_kelamin: 'Laki-laki',
+          blok: 'Blok Atas',
+          kamar: '11',
+          kamar_sidb: '11',
+          batch_bpjs: 'Batch 1',
+        } as any,
+      ],
+      kunjungan: [],
+      referensi: [],
+      penyakit: [],
+      master_obat: [],
+      resep_obat: [],
+      stok_obat_mutasi: [],
+      observasi: [
+        {
+          id: 'obs-akt-1',
+          wbp_id: 'wbp-v23-1',
+          nama: 'DEDI TEST',
+          kamar: '11',
+          status: 'aktif',
+          dihapus: false,
+        },
+        {
+          id: 'obs-del-1',
+          wbp_id: 'wbp-v23-1',
+          nama: 'DEDI TEST',
+          kamar: '11',
+          status: 'selesai',
+          dihapus: true,
+        },
+      ],
+      observasi_logs: [],
+      pengaturan: {
+        batches: [
+          { nama: 'Batch 1', warna: 'teal', keterangan: 'Prioritas 2026' },
+          { nama: 'Batch 2', warna: 'amber', keterangan: 'Gelombang lanjutan' },
+        ],
+      },
+      sidb_history: [],
+      audit_logs: [],
+      riwayat_pindah_kamar: [],
+      pelanggaran_wbp: [
+        {
+          id: 'pel-v23-1',
+          wbp_id: 'wbp-v23-1',
+          nama_wbp: 'DEDI TEST',
+          nik: '5205010101900555',
+          tanggal: '19/12/2026',
+          keterangan: 'Tidak hadir apel malam',
+          petugas: 'kamtib',
+          dibuat_pada: '2026-12-19T12:00:00.000Z',
+          diubah_pada: '',
+        },
+      ],
+      preferences: {
+        theme: 'dark',
+        signature_defaults: { kota: 'Dompu', pejabat: 'Kepala Klinik' },
+        kamtib_signature_defaults: { kota: 'Dompu', pejabat: 'Kepala KPLP' },
+        laporan_fields: { judul: 'Laporan Bulanan' },
+      },
+    });
+
+    assert.equal(wb.SheetNames.length, 16, `Expected 16 sheets, got ${wb.SheetNames.length}: ${wb.SheetNames.join(', ')}`);
+    assert.ok(wb.Sheets['BATCH_BPJS'], 'BATCH_BPJS sheet must exist');
+    assert.ok(wb.Sheets['PELANGGARAN_WBP'], 'PELANGGARAN_WBP sheet must exist');
+    assert.ok(wb.Sheets['RIWAYAT_PINDAH_KAMAR'], 'RIWAYAT_PINDAH_KAMAR sheet must exist');
+
+    const parsed = parseComprehensiveExcelWorkbook(wb);
+    const customBatch1 = parsed.pengaturan.batches.find((b: any) => b.nama === 'Batch 1');
+    const customBatch2 = parsed.pengaturan.batches.find((b: any) => b.nama === 'Batch 2');
+    assert.ok(customBatch1, 'Batch 1 must survive round-trip');
+    assert.ok(customBatch2, 'Batch 2 must survive round-trip');
+    assert.equal(customBatch1.warna, 'teal');
+    assert.equal(customBatch1.keterangan, 'Prioritas 2026');
+    assert.equal(customBatch2.warna, 'amber');
+    assert.equal(parsed.pelanggaran_wbp.length, 1);
+    assert.equal(parsed.pelanggaran_wbp[0].keterangan, 'Tidak hadir apel malam');
+    assert.equal(parsed.observasi.length, 2);
+    assert.equal(parsed.observasi.filter((o: any) => o.dihapus).length, 1);
+    assert.deepEqual(parsed.preferences.kamtib_signature_defaults, { kota: 'Dompu', pejabat: 'Kepala KPLP' });
+    assert.deepEqual(parsed.preferences.signature_defaults, { kota: 'Dompu', pejabat: 'Kepala Klinik' });
+  });
+
+  it('chunks and reassembles JSON settings exceeding 30,000 chars without truncation in Excel', () => {
+    const largeValue = 'X'.repeat(65000);
+    const largeLaporanFields = {
+      judul: 'Laporan Panjang',
+      catatan_panjang: largeValue,
+    };
+
+    const wb = buildComprehensiveBackupWorkbook({
+      version: '2.3',
+      exported_at: '2026-12-19T08:00:00.000Z',
+      wbp: [],
+      kunjungan: [],
+      referensi: [],
+      penyakit: [],
+      pengaturan: { batches: [] },
+      sidb_history: [],
+      audit_logs: [],
+      preferences: {
+        theme: 'light',
+        laporan_fields: largeLaporanFields,
+      },
+    });
+
+    const settingsRows = XLSX.utils.sheet_to_json<any>(wb.Sheets['PENGATURAN_SISTEM'], { defval: '' });
+    assert.ok(
+      settingsRows.some((r) => r.Kunci === 'laporan_fields_json__parts'),
+      'Expected chunk metadata row for laporan_fields_json'
+    );
+    const part1 = settingsRows.find((r) => r.Kunci === 'laporan_fields_json__part_1');
+    assert.ok(part1 && String(part1.Nilai).length <= 30000);
+
+    const parsed = parseComprehensiveExcelWorkbook(wb);
+    assert.deepEqual(parsed.preferences.laporan_fields, largeLaporanFields);
+    assert.equal(parsed.preferences.laporan_fields.catatan_panjang.length, 65000);
+  });
+
+  it('keeps backward compatibility when v2.2 Excel lacks BATCH_BPJS, PELANGGARAN_WBP, and kamtib_signature_defaults', () => {
+    const wb = XLSX.utils.book_new();
+    XLSX.utils.book_append_sheet(
+      wb,
+      XLSX.utils.json_to_sheet([{ Bagian: 'Versi Cadangan', Keterangan: '2.2', Jumlah_Data: '' }]),
+      'RINGKASAN_BACKUP'
+    );
+    XLSX.utils.book_append_sheet(
+      wb,
+      XLSX.utils.json_to_sheet([{ No: 1, ID: 'legacy-w', Nama: 'WBP LAMA' }]),
+      'DATA_WBP'
+    );
+    XLSX.utils.book_append_sheet(
+      wb,
+      XLSX.utils.json_to_sheet([
+        { Kunci: 'batch_1', Nilai: 'Batch Lama (#3B82F6)' },
+      ]),
+      'PENGATURAN_SISTEM'
+    );
+
+    const parsed = parseComprehensiveExcelWorkbook(wb);
+    assert.equal(parsed.pelanggaran_wbp, undefined);
+    assert.equal(parsed.preferences?.kamtib_signature_defaults, undefined);
+    assert.ok(parsed.pengaturan.batches.some((b: any) => b.nama === 'Batch Lama' && b.warna === '#3B82F6'));
+  });
+
+  it('normalizeParsedKamtibBackup preserves preferences.kamtib_signature_defaults and flags summary', () => {
+    const parsed = normalizeParsedKamtibBackup({
+      version: 'kamtib-1.0',
+      portal: 'kamtib',
+      wbp: [],
+      riwayat_pindah_kamar: [],
+      pelanggaran_wbp: [],
+      sidb_history: [],
+      preferences: {
+        kamtib_signature_defaults: {
+          kota: 'Dompu',
+          pejabat_nama: 'Petugas Kamtib',
+        },
+      },
+    });
+
+    assert.equal(parsed.summary.hasSignatureDefaults, true);
+    assert.deepEqual(parsed.payload.preferences?.kamtib_signature_defaults, {
+      kota: 'Dompu',
+      pejabat_nama: 'Petugas Kamtib',
+    });
+  });
+});
+
 

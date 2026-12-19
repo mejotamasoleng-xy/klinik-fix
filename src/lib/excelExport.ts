@@ -221,13 +221,38 @@ export function buildComprehensiveBackupWorkbook(backupData: {
   observasi?: any[];
   observasi_logs?: any[];
   riwayat_pindah_kamar?: any[];
-  preferences?: { theme?: string; signature_defaults?: any; laporan_fields?: any };
+  pelanggaran_wbp?: any[];
+  preferences?: {
+    theme?: string;
+    signature_defaults?: any;
+    kamtib_signature_defaults?: any;
+    laporan_fields?: any;
+  };
 }): XLSX.WorkBook {
   const wb = XLSX.utils.book_new();
+  const EXCEL_CHUNK_SIZE = 30000;
   const safeStr = (v: any) => {
     if (v === null || v === undefined) return '';
     const s = String(v);
     return s.length > 32000 ? s.slice(0, 32000) : s;
+  };
+  const pushChunkedSettingRows = (rows: { Kunci: string; Nilai: string }[], key: string, rawJson: string) => {
+    if (!rawJson) {
+      rows.push({ Kunci: key, Nilai: '' });
+      return;
+    }
+    if (rawJson.length <= EXCEL_CHUNK_SIZE) {
+      rows.push({ Kunci: key, Nilai: rawJson });
+      return;
+    }
+    const partCount = Math.ceil(rawJson.length / EXCEL_CHUNK_SIZE);
+    rows.push({ Kunci: `${key}__parts`, Nilai: String(partCount) });
+    for (let i = 0; i < partCount; i++) {
+      rows.push({
+        Kunci: `${key}__part_${i + 1}`,
+        Nilai: rawJson.slice(i * EXCEL_CHUNK_SIZE, (i + 1) * EXCEL_CHUNK_SIZE),
+      });
+    }
   };
 
   const kunjunganList = backupData.kunjungan || [];
@@ -235,26 +260,31 @@ export function buildComprehensiveBackupWorkbook(backupData: {
   const observasiList = backupData.observasi || [];
   const observasiLogsList = backupData.observasi_logs || [];
   const roomLogsList = backupData.riwayat_pindah_kamar || [];
+  const violationList = backupData.pelanggaran_wbp || [];
+  const batchList = Array.isArray(backupData.pengaturan?.batches) ? backupData.pengaturan.batches : [];
 
   // 1. RINGKASAN_BACKUP
   const summaryRows = [
     { Bagian: 'Nama Aplikasi', Keterangan: 'Klinik Pratama Lapas Kelas IIB Dompu', Jumlah_Data: '' },
-    { Bagian: 'Versi Cadangan', Keterangan: backupData.version || '2.2', Jumlah_Data: '' },
+    { Bagian: 'Versi Cadangan', Keterangan: backupData.version || '2.3', Jumlah_Data: '' },
     { Bagian: 'Waktu Ekspor', Keterangan: backupData.exported_at || new Date().toISOString(), Jumlah_Data: '' },
-    { Bagian: 'DATA_WBP', Keterangan: 'Seluruh master data warga binaan (termasuk arsip, lama tinggal & catatan Kamar 11)', Jumlah_Data: backupData.wbp?.length || 0 },
+    { Bagian: 'DATA_WBP', Keterangan: 'Seluruh master data warga binaan (termasuk BPJS, arsip, lama tinggal & catatan Kamar 11)', Jumlah_Data: backupData.wbp?.length || 0 },
     { Bagian: 'INPUT_HARIAN (Aktif)', Keterangan: 'Catatan kunjungan pelayanan medis aktif', Jumlah_Data: kunjunganList.filter((k) => !k.dihapus && !k.arsip).length },
     { Bagian: 'ARSIP_KUNJUNGAN', Keterangan: 'Catatan kunjungan tahun-tahun yang diarsipkan', Jumlah_Data: kunjunganList.filter((k) => Boolean(k.arsip) && !k.dihapus).length },
     { Bagian: 'KOTAK_SAMPAH_KUNJUNGAN', Keterangan: 'Catatan kunjungan yang dihapus lunak', Jumlah_Data: kunjunganList.filter((k) => Boolean(k.dihapus)).length },
-    { Bagian: 'OBSERVASI_PASIEN', Keterangan: 'Sesi pemantauan observasi pasien (aktif & selesai)', Jumlah_Data: observasiList.filter((o) => !o.dihapus).length },
-    { Bagian: 'CATATAN_OBSERVASI', Keterangan: 'Log berkala tanda vital (TTV), keluhan & perkembangan', Jumlah_Data: observasiLogsList.length },
+    { Bagian: 'OBSERVASI_PASIEN (Aktif & Selesai)', Keterangan: 'Sesi pemantauan observasi pasien (tidak dihapus)', Jumlah_Data: observasiList.filter((o) => !o.dihapus).length },
+    { Bagian: 'OBSERVASI_DIHAPUS', Keterangan: 'Sesi observasi yang dihapus lunak', Jumlah_Data: observasiList.filter((o) => Boolean(o.dihapus)).length },
+    { Bagian: 'CATATAN_OBSERVASI', Keterangan: 'Log berkala tanda vital (TTV), keluhan, perkembangan & multi-obat', Jumlah_Data: observasiLogsList.length },
     { Bagian: 'REFERENSI_ICD10', Keterangan: 'Kamus pemetaan keluhan ke penyakit & ICD-10', Jumlah_Data: backupData.referensi?.length || 0 },
     { Bagian: 'DAFTAR_PENYAKIT', Keterangan: 'Master kategori dan jenis penyakit', Jumlah_Data: backupData.penyakit?.length || 0 },
-    { Bagian: 'MASTER_OBAT', Keterangan: 'Daftar master obat, kekuatan sediaan, stok aktif, batas minimum & mode', Jumlah_Data: backupData.master_obat?.length || 0 },
+    { Bagian: 'MASTER_OBAT', Keterangan: 'Daftar master obat, kekuatan sediaan, isi vial ml, stok aktif, batas minimum & mode', Jumlah_Data: backupData.master_obat?.length || 0 },
     { Bagian: 'RESEP_OBAT', Keterangan: 'Catatan pengeluaran, satuan pemberian, potong stok & dosis obat per kunjungan', Jumlah_Data: backupData.resep_obat?.length || 0 },
     { Bagian: 'MUTASI_STOK', Keterangan: 'Riwayat stok masuk, stok opname & pemakaian klinik (aktif + arsip)', Jumlah_Data: mutasiList.length },
-    { Bagian: 'PENGATURAN_SISTEM', Keterangan: 'Konfigurasi klinik, batch BPJS, tanda tangan, template laporan & preferensi', Jumlah_Data: backupData.pengaturan?.batches?.length || 0 },
+    { Bagian: 'BATCH_BPJS', Keterangan: 'Konfigurasi nama, warna, dan keterangan Batch BPJS', Jumlah_Data: batchList.length },
+    { Bagian: 'PENGATURAN_SISTEM', Keterangan: 'Konfigurasi klinik, tanda tangan Klinik & Kamtib, template laporan & preferensi', Jumlah_Data: '' },
     { Bagian: 'RIWAYAT_SIDB', Keterangan: 'Riwayat pembaruan file SIDB', Jumlah_Data: backupData.sidb_history?.length || 0 },
     { Bagian: 'RIWAYAT_PINDAH_KAMAR', Keterangan: 'Riwayat perpindahan kamar hunian WBP', Jumlah_Data: roomLogsList.length },
+    { Bagian: 'PELANGGARAN_WBP', Keterangan: 'Catatan pelanggaran disiplin WBP (Kamtib)', Jumlah_Data: violationList.length },
     { Bagian: 'AUDIT_LOG', Keterangan: 'Riwayat aktivitas petugas lintas perangkat (penuh tanpa batas)', Jumlah_Data: backupData.audit_logs?.length || 0 },
   ];
   XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(summaryRows), 'RINGKASAN_BACKUP');
@@ -449,35 +479,53 @@ export function buildComprehensiveBackupWorkbook(backupData: {
     'MUTASI_STOK'
   );
 
-  // 9. PENGATURAN_SISTEM
+  // 9. BATCH_BPJS (dedicated readable & lossless sheet)
+  const batchRows = batchList.map((b: any, idx: number) => ({
+    No: idx + 1,
+    'Nama Batch': safeStr(b.nama),
+    Warna: safeStr(b.warna),
+    Keterangan: safeStr(b.keterangan),
+  }));
+  XLSX.utils.book_append_sheet(
+    wb,
+    XLSX.utils.json_to_sheet(batchRows.length > 0 ? batchRows : [{ Info: 'Belum ada konfigurasi batch BPJS' }]),
+    'BATCH_BPJS'
+  );
+
+  // 10. PENGATURAN_SISTEM (chunked rows prevent silent 32k Excel cell truncation)
   const peng = backupData.pengaturan || {};
-  const settingsRows = [
+  const settingsRows: { Kunci: string; Nilai: string }[] = [
     { Kunci: 'batas_sering_berobat_kali', Nilai: safeStr(peng.batas_sering_berobat_kali ?? 7) },
     { Kunci: 'periode_sering_hari', Nilai: safeStr(peng.periode_sering_hari ?? 7) },
     { Kunci: 'nama_klinik', Nilai: safeStr(peng.nama_klinik || 'Klinik Pratama Lapas Kelas IIB Dompu') },
     { Kunci: 'dokter_penanggung_jawab', Nilai: safeStr(peng.dokter_penanggung_jawab || '') },
     { Kunci: 'perawat_pemeriksa', Nilai: safeStr(peng.perawat_pemeriksa || '') },
     { Kunci: 'preferensi_tema', Nilai: safeStr(backupData.preferences?.theme || 'light') },
-    {
-      Kunci: 'signature_defaults_json',
-      Nilai: backupData.preferences?.signature_defaults
-        ? safeStr(JSON.stringify(backupData.preferences.signature_defaults))
-        : '',
-    },
-    {
-      Kunci: 'laporan_fields_json',
-      Nilai: backupData.preferences?.laporan_fields
-        ? safeStr(JSON.stringify(backupData.preferences.laporan_fields))
-        : '',
-    },
-    { Kunci: 'batches_json', Nilai: safeStr(JSON.stringify(peng.batches || [])) },
-    ...(Array.isArray(peng.batches)
-      ? peng.batches.map((b: any, idx: number) => ({
-          Kunci: `batch_${idx + 1}`,
-          Nilai: `${b.nama} (${b.warna})`,
-        }))
-      : []),
   ];
+  pushChunkedSettingRows(
+    settingsRows,
+    'signature_defaults_json',
+    backupData.preferences?.signature_defaults ? JSON.stringify(backupData.preferences.signature_defaults) : ''
+  );
+  pushChunkedSettingRows(
+    settingsRows,
+    'kamtib_signature_defaults_json',
+    backupData.preferences?.kamtib_signature_defaults
+      ? JSON.stringify(backupData.preferences.kamtib_signature_defaults)
+      : ''
+  );
+  pushChunkedSettingRows(
+    settingsRows,
+    'laporan_fields_json',
+    backupData.preferences?.laporan_fields ? JSON.stringify(backupData.preferences.laporan_fields) : ''
+  );
+  pushChunkedSettingRows(settingsRows, 'batches_json', JSON.stringify(batchList));
+  batchList.forEach((b: any, idx: number) => {
+    settingsRows.push({
+      Kunci: `batch_${idx + 1}`,
+      Nilai: `${b.nama} (${b.warna})`,
+    });
+  });
   XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(settingsRows), 'PENGATURAN_SISTEM');
 
   // 9. RIWAYAT_SIDB
@@ -604,6 +652,25 @@ export function buildComprehensiveBackupWorkbook(backupData: {
     wb,
     XLSX.utils.json_to_sheet(roomLogRows.length > 0 ? roomLogRows : [{ Info: 'Belum ada riwayat pindah kamar' }]),
     'RIWAYAT_PINDAH_KAMAR'
+  );
+
+  // 16. PELANGGARAN_WBP (Kamtib violations included in full unified system backup)
+  const violationRows = violationList.map((v: any, idx: number) => ({
+    No: idx + 1,
+    ID: safeStr(v.id),
+    'WBP ID': safeStr(v.wbp_id),
+    'Nama WBP': safeStr(v.nama_wbp),
+    NIK: safeStr(v.nik),
+    Tanggal: safeStr(v.tanggal),
+    Keterangan: safeStr(v.keterangan),
+    Petugas: safeStr(v.petugas),
+    'Dibuat Pada': safeStr(v.dibuat_pada),
+    'Diubah Pada': safeStr(v.diubah_pada),
+  }));
+  XLSX.utils.book_append_sheet(
+    wb,
+    XLSX.utils.json_to_sheet(violationRows.length > 0 ? violationRows : [{ Info: 'Belum ada catatan pelanggaran' }]),
+    'PELANGGARAN_WBP'
   );
 
   return wb;
@@ -827,9 +894,33 @@ export function parseComprehensiveExcelWorkbook(workbook: XLSX.WorkBook): any {
               })
           : undefined;
 
+        const readChunkedSetting = (map: Map<string, string>, key: string): string => {
+          const partsRaw = map.get(`${key}__parts`);
+          if (partsRaw) {
+            const count = Number(partsRaw);
+            if (Number.isInteger(count) && count > 0) {
+              let combined = '';
+              for (let i = 1; i <= count; i++) {
+                combined += map.get(`${key}__part_${i}`) ?? '';
+              }
+              return combined;
+            }
+          }
+          if (map.has(`${key}__part_1`)) {
+            let combined = '';
+            let i = 1;
+            while (map.has(`${key}__part_${i}`)) {
+              combined += map.get(`${key}__part_${i}`) ?? '';
+              i++;
+            }
+            return combined;
+          }
+          return map.get(key) ?? '';
+        };
+
         const settingsSheet = readSheet('PENGATURAN_SISTEM');
         const settingsMap = new Map<string, string>();
-        const fallbackBatches: { nama: string; warna: string }[] = [];
+        const fallbackBatches: { nama: string; warna: string; keterangan?: string }[] = [];
         settingsSheet.forEach((r) => {
           const k = String(r.Kunci || '').trim();
           const v = String(r.Nilai ?? '');
@@ -842,19 +933,35 @@ export function parseComprehensiveExcelWorkbook(workbook: XLSX.WorkBook): any {
           }
         });
 
-        let parsedBatches = fallbackBatches;
-        const batchesJson = settingsMap.get('batches_json');
-        if (batchesJson) {
-          try {
-            const arr = JSON.parse(batchesJson);
-            if (Array.isArray(arr)) parsedBatches = arr;
-          } catch {
-            // fallback
+        const hasBatchSheet = Boolean(workbook.Sheets['BATCH_BPJS']);
+        const batchesFromSheet = hasBatchSheet
+          ? readSheet('BATCH_BPJS')
+              .filter((r) => String(r['Nama Batch'] || r.nama || '').trim() !== '')
+              .map((r) => ({
+                nama: String(r['Nama Batch'] || r.nama || '').trim(),
+                warna: String(r.Warna || r.warna || '#E2E8F0').trim(),
+                ...(String(r.Keterangan || r.keterangan || '').trim()
+                  ? { keterangan: String(r.Keterangan || r.keterangan || '').trim() }
+                  : {}),
+              }))
+          : [];
+
+        let parsedBatches: { nama: string; warna: string; keterangan?: string }[] =
+          batchesFromSheet.length > 0 ? batchesFromSheet : fallbackBatches;
+        if (batchesFromSheet.length === 0) {
+          const batchesJson = readChunkedSetting(settingsMap, 'batches_json');
+          if (batchesJson) {
+            try {
+              const arr = JSON.parse(batchesJson);
+              if (Array.isArray(arr)) parsedBatches = arr;
+            } catch {
+              // fallback
+            }
           }
         }
 
         let signatureDefaults: any = undefined;
-        const sigJson = settingsMap.get('signature_defaults_json');
+        const sigJson = readChunkedSetting(settingsMap, 'signature_defaults_json');
         if (sigJson) {
           try {
             signatureDefaults = JSON.parse(sigJson);
@@ -863,8 +970,18 @@ export function parseComprehensiveExcelWorkbook(workbook: XLSX.WorkBook): any {
           }
         }
 
+        let kamtibSignatureDefaults: any = undefined;
+        const kamtibSigJson = readChunkedSetting(settingsMap, 'kamtib_signature_defaults_json');
+        if (kamtibSigJson) {
+          try {
+            kamtibSignatureDefaults = JSON.parse(kamtibSigJson);
+          } catch {
+            kamtibSignatureDefaults = undefined;
+          }
+        }
+
         let laporanFields: any = undefined;
-        const lapJson = settingsMap.get('laporan_fields_json');
+        const lapJson = readChunkedSetting(settingsMap, 'laporan_fields_json');
         if (lapJson) {
           try {
             laporanFields = JSON.parse(lapJson);
@@ -1024,8 +1141,25 @@ export function parseComprehensiveExcelWorkbook(workbook: XLSX.WorkBook): any {
         }))
     : undefined;
 
+  const hasViolationSheet = Boolean(workbook.Sheets['PELANGGARAN_WBP']);
+  const pelanggaran_wbp = hasViolationSheet
+    ? readSheet('PELANGGARAN_WBP')
+        .filter((r) => String(r.ID || r.id || '').trim() !== '' && String(r.Keterangan || r.keterangan || '').trim() !== '')
+        .map((r) => ({
+          id: String(r.ID || r.id).trim(),
+          wbp_id: String(r['WBP ID'] || r.wbp_id || '').trim() || null,
+          nama_wbp: String(r['Nama WBP'] || r.nama_wbp || '').trim(),
+          nik: String(r.NIK || r.nik || '').trim(),
+          tanggal: normalizeDateIndo(r.Tanggal || r.tanggal || ''),
+          keterangan: String(r.Keterangan || r.keterangan || '').trim(),
+          petugas: String(r.Petugas || r.petugas || 'kamtib').trim(),
+          dibuat_pada: String(r['Dibuat Pada'] || r.dibuat_pada || new Date().toISOString()).trim(),
+          diubah_pada: String(r['Diubah Pada'] || r.diubah_pada || '').trim(),
+        }))
+    : undefined;
+
   return {
-    version: versionRow ? String(versionRow.Keterangan || '2.2') : '2.2',
+    version: versionRow ? String(versionRow.Keterangan || '2.3') : '2.3',
     app_name: 'Klinik Pratama Lapas Kelas IIB Dompu',
     exported_at: timeRow ? String(timeRow.Keterangan || new Date().toISOString()) : new Date().toISOString(),
     wbp,
@@ -1038,12 +1172,14 @@ export function parseComprehensiveExcelWorkbook(workbook: XLSX.WorkBook): any {
     ...(observasi !== undefined ? { observasi } : {}),
     ...(observasi_logs !== undefined ? { observasi_logs } : {}),
     ...(riwayat_pindah_kamar !== undefined ? { riwayat_pindah_kamar } : {}),
+    ...(pelanggaran_wbp !== undefined ? { pelanggaran_wbp } : {}),
     pengaturan,
     sidb_history,
     audit_logs,
     preferences: {
       theme: settingsMap.get('preferensi_tema') || 'light',
       ...(signatureDefaults ? { signature_defaults: signatureDefaults } : {}),
+      ...(kamtibSignatureDefaults ? { kamtib_signature_defaults: kamtibSignatureDefaults } : {}),
       ...(laporanFields ? { laporan_fields: laporanFields } : {}),
     },
   };

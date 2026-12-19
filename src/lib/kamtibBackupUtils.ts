@@ -29,6 +29,9 @@ export interface KamtibBackupPayload {
   riwayat_pindah_kamar: RiwayatPindahKamarItem[];
   pelanggaran_wbp: PelanggaranWbpItem[];
   sidb_history?: SidbUpdateHistory[];
+  preferences?: {
+    kamtib_signature_defaults?: any;
+  };
 }
 
 export interface KamtibBackupSummary {
@@ -40,6 +43,7 @@ export interface KamtibBackupSummary {
   roomLogs: number;
   violations: number;
   sidbHistory: number;
+  hasSignatureDefaults?: boolean;
 }
 
 export function buildKamtibBackupSheets(backup: KamtibBackupPayload) {
@@ -197,6 +201,11 @@ export function normalizeParsedKamtibBackup(raw: any): {
       catatan_kamar_11_oleh: w.catatan_kamar_11_oleh || '',
     }));
 
+  const kamtibSignatureDefaults =
+    raw.preferences?.kamtib_signature_defaults && typeof raw.preferences.kamtib_signature_defaults === 'object'
+      ? raw.preferences.kamtib_signature_defaults
+      : undefined;
+
   const payload: KamtibBackupPayload = {
     version: String(raw.version || 'kamtib-1.0'),
     portal: 'kamtib',
@@ -206,6 +215,7 @@ export function normalizeParsedKamtibBackup(raw: any): {
     riwayat_pindah_kamar: rawLogs,
     pelanggaran_wbp: rawViolations,
     ...(rawSidb !== undefined ? { sidb_history: rawSidb } : {}),
+    ...(kamtibSignatureDefaults ? { preferences: { kamtib_signature_defaults: kamtibSignatureDefaults } } : {}),
   };
 
   const wbpArsip = wbp.filter((w) => w.status_arsip === 'arsip').length;
@@ -220,6 +230,7 @@ export function normalizeParsedKamtibBackup(raw: any): {
       roomLogs: rawLogs.length,
       violations: rawViolations.length,
       sidbHistory: rawSidb?.length ?? 0,
+      hasSignatureDefaults: Boolean(kamtibSignatureDefaults),
     },
   };
 }

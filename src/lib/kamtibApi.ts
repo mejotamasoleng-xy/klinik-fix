@@ -330,7 +330,21 @@ export async function exportArchivedWbpToExcel(items: KamtibWbpItem[]) {
 
 export async function exportKamtibFullBackup(): Promise<import('./kamtibBackupUtils').KamtibBackupPayload> {
   const res = await kamtibFetch('/api/kamtib/backup/export');
-  return res.json();
+  const payload = await res.json();
+  if (typeof window !== 'undefined') {
+    try {
+      const rawSig = localStorage.getItem('kamtib_dompu_signature_defaults_v1');
+      if (rawSig) {
+        payload.preferences = {
+          ...(payload.preferences || {}),
+          kamtib_signature_defaults: JSON.parse(rawSig),
+        };
+      }
+    } catch {
+      // ignore malformed local preference
+    }
+  }
+  return payload;
 }
 
 export async function restoreKamtibFullBackup(
@@ -349,7 +363,19 @@ export async function restoreKamtibFullBackup(
     method: 'POST',
     body: JSON.stringify(payload),
   });
-  return res.json();
+  const data = await res.json();
+  if (typeof window !== 'undefined' && payload.preferences?.kamtib_signature_defaults) {
+    try {
+      localStorage.setItem(
+        'kamtib_dompu_signature_defaults_v1',
+        JSON.stringify(payload.preferences.kamtib_signature_defaults)
+      );
+      window.dispatchEvent(new CustomEvent('kamtib:signature-defaults-updated'));
+    } catch {
+      // ignore storage error
+    }
+  }
+  return data;
 }
 
 export async function exportKamtibBackupToExcel(

@@ -59,13 +59,16 @@ interface BackupPreview {
     stokMutasi: number;
     stokMutasiArsip: number;
     observasi: number;
+    observasiDihapus: number;
     observasiLogs: number;
     batches: number;
     riwayatPindahKamar: number;
+    pelanggaranWbp: number;
     sidbHistory: number;
     auditLogs: number;
     hasLaporanConfig: boolean;
     hasSignatureDefaults: boolean;
+    hasKamtibSignatureDefaults: boolean;
     theme: string;
   };
 }
@@ -78,6 +81,7 @@ export default function DataImporter() {
   const [previewHeaders, setPreviewHeaders] = useState<string[]>([]);
   const [validationIssues, setValidationIssues] = useState<string[]>([]);
   const [successMsg, setSuccessMsg] = useState<string | null>(null);
+  const [warningMsg, setWarningMsg] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [isImporting, setIsImporting] = useState(false);
 
@@ -102,7 +106,9 @@ export default function DataImporter() {
     (sum, y) => sum + (y.mutasiArchivedCount || 0),
     0
   );
-  const observasiCount = store.getObservasiList(false).length;
+  const allObservasi = store.getObservasiList(true);
+  const observasiCount = allObservasi.filter((o) => !o.dihapus).length;
+  const observasiDeletedCount = allObservasi.filter((o) => Boolean(o.dihapus)).length;
   const observasiLogsCount = store.getAllObservasiLogs().length;
   const batchesCount = store.getPengaturan().batches.length;
   const sidbHistoryCount = store.getSidbHistory().length;
@@ -343,8 +349,12 @@ export default function DataImporter() {
     if (isExportingJson) return;
     setIsExportingJson(true);
     setErrorMsg(null);
+    setWarningMsg(null);
+    setSuccessMsg(null);
     try {
       const jsonStr = await store.exportFullBackupAsync();
+      const parsed = JSON.parse(jsonStr);
+      const isOfflineFallback = parsed?.exported_source === 'local_offline';
       const blob = new Blob([jsonStr], { type: 'application/json' });
       const url = URL.createObjectURL(blob);
       const a = document.createElement('a');
@@ -354,7 +364,13 @@ export default function DataImporter() {
       a.click();
       document.body.removeChild(a);
       setTimeout(() => URL.revokeObjectURL(url), 1000);
-      setSuccessMsg('Cadangan menyeluruh (.json) berhasil diunduh langsung dari Cloud SQL.');
+      if (isOfflineFallback) {
+        setWarningMsg(
+          'Server tidak dapat dijangkau sehingga cadangan diambil dari cache lokal offline. Data arsip tahunan, Riwayat Pindah Kamar, dan Pelanggaran Kamtib tidak ikut dalam salinan offline ini.'
+        );
+      } else {
+        setSuccessMsg('Cadangan menyeluruh sistem (.json) berhasil diunduh langsung dari Cloud SQL.');
+      }
     } catch (err: any) {
       setErrorMsg('Gagal mengunduh cadangan JSON: ' + err.message);
     } finally {
@@ -366,11 +382,20 @@ export default function DataImporter() {
     if (isExportingExcel) return;
     setIsExportingExcel(true);
     setErrorMsg(null);
+    setWarningMsg(null);
+    setSuccessMsg(null);
     try {
       const jsonStr = await store.exportFullBackupAsync();
       const parsed = JSON.parse(jsonStr);
+      const isOfflineFallback = parsed?.exported_source === 'local_offline';
       exportComprehensiveBackupToExcel(parsed);
-      setSuccessMsg('Buku kerja cadangan Excel lengkap (.xlsx, 14 sheet) berhasil diunduh langsung dari Cloud SQL.');
+      if (isOfflineFallback) {
+        setWarningMsg(
+          'Server tidak dapat dijangkau sehingga file Excel (.xlsx, 16 sheet) diambil dari cache lokal offline. Data arsip tahunan, Riwayat Pindah Kamar, dan Pelanggaran Kamtib tidak ikut dalam salinan offline ini.'
+        );
+      } else {
+        setSuccessMsg('Buku kerja cadangan Excel lengkap (.xlsx, 16 sheet) berhasil diunduh langsung dari Cloud SQL.');
+      }
     } catch (err: any) {
       setErrorMsg('Gagal mengunduh cadangan Excel: ' + err.message);
     } finally {
@@ -394,10 +419,11 @@ export default function DataImporter() {
 
     const kunjunganArr = Array.isArray(parsed.kunjungan) ? parsed.kunjungan : [];
     const mutasiArr = Array.isArray(parsed.stok_obat_mutasi) ? parsed.stok_obat_mutasi : [];
+    const observasiArr = Array.isArray(parsed.observasi) ? parsed.observasi : [];
     setBackupPreview({
       rawText,
       fileName,
-      version: parsed.version || '2.1',
+      version: parsed.version || '2.3',
       exportedAt: parsed.exported_at || '-',
       counts: {
         wbp: Array.isArray(parsed.wbp) ? parsed.wbp.length : 0,
@@ -410,14 +436,17 @@ export default function DataImporter() {
         resepObat: Array.isArray(parsed.resep_obat) ? parsed.resep_obat.length : 0,
         stokMutasi: mutasiArr.length,
         stokMutasiArsip: mutasiArr.filter((m: any) => Boolean(m.arsip)).length,
-        observasi: Array.isArray(parsed.observasi) ? parsed.observasi.filter((o: any) => !o.dihapus).length : 0,
+        observasi: observasiArr.filter((o: any) => !o.dihapus).length,
+        observasiDihapus: observasiArr.filter((o: any) => Boolean(o.dihapus)).length,
         observasiLogs: Array.isArray(parsed.observasi_logs) ? parsed.observasi_logs.length : 0,
         batches: Array.isArray(parsed.pengaturan?.batches) ? parsed.pengaturan.batches.length : 0,
         riwayatPindahKamar: Array.isArray(parsed.riwayat_pindah_kamar) ? parsed.riwayat_pindah_kamar.length : 0,
+        pelanggaranWbp: Array.isArray(parsed.pelanggaran_wbp) ? parsed.pelanggaran_wbp.length : 0,
         sidbHistory: Array.isArray(parsed.sidb_history) ? parsed.sidb_history.length : 0,
         auditLogs: Array.isArray(parsed.audit_logs) ? parsed.audit_logs.length : 0,
         hasLaporanConfig: Boolean(parsed.preferences?.laporan_fields),
         hasSignatureDefaults: Boolean(parsed.preferences?.signature_defaults),
+        hasKamtibSignatureDefaults: Boolean(parsed.preferences?.kamtib_signature_defaults),
         theme: parsed.preferences?.theme || 'light',
       },
     });
@@ -488,9 +517,14 @@ export default function DataImporter() {
       label: 'Mutasi Stok & Opname',
       count: `${(stokMutasiActiveCount + stokMutasiArchivedCount).toLocaleString('id-ID')} Log`,
     },
-    { label: 'Pasien Observasi', count: `${observasiCount.toLocaleString('id-ID')} Sesi · ${observasiLogsCount.toLocaleString('id-ID')} Log` },
-    { label: 'Batch, TTD & Laporan', count: `${batchesCount.toLocaleString('id-ID')} Batch` },
+    {
+      label: 'Pasien Observasi',
+      count: `${observasiCount.toLocaleString('id-ID')} Sesi${observasiDeletedCount > 0 ? ` (+${observasiDeletedCount} hapus)` : ''} · ${observasiLogsCount.toLocaleString('id-ID')} Log`,
+    },
+    { label: 'Batch BPJS', count: `${batchesCount.toLocaleString('id-ID')} Batch` },
+    { label: 'Preferensi TTD & Laporan', count: 'TTD Klinik & Kamtib' },
     { label: 'Riwayat Pindah Kamar', count: 'Ikut dicadangkan' },
+    { label: 'Pelanggaran Kamtib', count: 'Ikut dicadangkan' },
     { label: 'Riwayat SIDB', count: `${sidbHistoryCount.toLocaleString('id-ID')} Sesi` },
     { label: 'Audit Log Penuh', count: `${auditLogsCount.toLocaleString('id-ID')}+ Log` },
   ];
@@ -522,6 +556,13 @@ export default function DataImporter() {
         <div className="p-4 rounded-xl bg-teal-50 dark:bg-teal-950/40 border border-teal-200 dark:border-teal-900 text-teal-800 dark:text-teal-200 text-xs flex items-center gap-2">
           <CheckCircle className="w-4 h-4 text-teal-600 shrink-0" />
           <span className="font-semibold">{successMsg}</span>
+        </div>
+      )}
+
+      {warningMsg && (
+        <div className="p-4 rounded-xl bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-900 text-amber-800 dark:text-amber-200 text-xs flex items-center gap-2">
+          <AlertCircle className="w-4 h-4 text-amber-600 shrink-0" />
+          <span className="font-semibold">{warningMsg}</span>
         </div>
       )}
 
@@ -817,7 +858,7 @@ export default function DataImporter() {
               <span>Cadangan Menyeluruh & Pemulihan Sistem (Full Backup)</span>
             </h3>
             <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-              Mencadangkan dan memulihkan 100% seluruh isi aplikasi langsung dari Cloud SQL termasuk data arsip, riwayat mutasi stok & stock opname, audit log penuh tanpa batas baris, dan setelan template laporan.
+              Mencadangkan dan memulihkan seluruh isi database dan pengaturan aplikasi langsung dari Cloud SQL dalam satu paket: Data WBP, Kunjungan &amp; Arsip, Obat/Resep/Mutasi, Observasi, Batch BPJS, Pelanggaran Kamtib, Riwayat Pindah Kamar, SIDB, Audit Log penuh, serta setelan TTD Klinik &amp; Kamtib dan konfigurasi laporan (template Word kustom di browser tidak ikut dicadangkan).
             </p>
           </div>
         </div>
@@ -853,7 +894,7 @@ export default function DataImporter() {
             className="px-4 py-2.5 bg-slate-100 hover:bg-slate-200 dark:bg-slate-800 dark:hover:bg-slate-700 disabled:opacity-60 text-slate-800 dark:text-slate-200 text-xs font-semibold rounded-lg flex items-center gap-2 transition-colors border border-slate-200 dark:border-slate-700 whitespace-nowrap shrink-0"
           >
             <FileSpreadsheet className="w-4 h-4 text-teal-600" />
-            <span>{isExportingExcel ? 'Menyiapkan Excel...' : 'Unduh Buku Kerja Excel Lengkap (.xlsx, 14 Sheet)'}</span>
+            <span>{isExportingExcel ? 'Menyiapkan Excel...' : 'Unduh Buku Kerja Excel Lengkap (.xlsx, 16 Sheet)'}</span>
           </button>
 
           <label className="px-4 py-2.5 bg-slate-100 hover:bg-slate-200 dark:bg-slate-800 dark:hover:bg-slate-700 text-slate-800 dark:text-slate-200 text-xs font-semibold rounded-lg flex items-center gap-2 transition-colors cursor-pointer border border-slate-200 dark:border-slate-700 whitespace-nowrap shrink-0">
@@ -925,7 +966,8 @@ export default function DataImporter() {
                 {backupPreview.counts.stokMutasiArsip > 0 ? ` (${backupPreview.counts.stokMutasiArsip} arsip)` : ''}
               </div>
               <div className="bg-white/80 dark:bg-slate-900/60 p-2 rounded border border-amber-200/80 dark:border-amber-900/50">
-                Pasien Observasi: <strong className="font-mono tabular-nums">{backupPreview.counts.observasi}</strong> ({backupPreview.counts.observasiLogs} log)
+                Pasien Observasi: <strong className="font-mono tabular-nums">{backupPreview.counts.observasi}</strong>
+                {backupPreview.counts.observasiDihapus > 0 ? ` (${backupPreview.counts.observasiDihapus} dihapus)` : ''} · {backupPreview.counts.observasiLogs} log
               </div>
               <div className="bg-white/80 dark:bg-slate-900/60 p-2 rounded border border-amber-200/80 dark:border-amber-900/50">
                 Batch BPJS: <strong className="font-mono tabular-nums">{backupPreview.counts.batches}</strong>
@@ -934,17 +976,23 @@ export default function DataImporter() {
                 Riwayat Pindah Kamar: <strong className="font-mono tabular-nums">{backupPreview.counts.riwayatPindahKamar}</strong>
               </div>
               <div className="bg-white/80 dark:bg-slate-900/60 p-2 rounded border border-amber-200/80 dark:border-amber-900/50">
+                Pelanggaran Kamtib: <strong className="font-mono tabular-nums">{backupPreview.counts.pelanggaranWbp}</strong>
+              </div>
+              <div className="bg-white/80 dark:bg-slate-900/60 p-2 rounded border border-amber-200/80 dark:border-amber-900/50">
                 Riwayat SIDB: <strong className="font-mono tabular-nums">{backupPreview.counts.sidbHistory}</strong>
               </div>
               <div className="bg-white/80 dark:bg-slate-900/60 p-2 rounded border border-amber-200/80 dark:border-amber-900/50">
                 Audit Log: <strong className="font-mono tabular-nums">{backupPreview.counts.auditLogs}</strong>
               </div>
             </div>
-            {(backupPreview.counts.hasLaporanConfig || backupPreview.counts.hasSignatureDefaults) && (
+            {(backupPreview.counts.hasLaporanConfig ||
+              backupPreview.counts.hasSignatureDefaults ||
+              backupPreview.counts.hasKamtibSignatureDefaults) && (
               <div className="text-[11px] text-teal-800 dark:text-teal-300 bg-teal-50/80 dark:bg-teal-950/40 border border-teal-200 dark:border-teal-900/50 rounded-lg px-3 py-1.5">
                 Setelan preferensi lokal ikut dipulihkan:{' '}
                 {[
-                  backupPreview.counts.hasSignatureDefaults ? 'Default TTD & Kop Surat' : '',
+                  backupPreview.counts.hasSignatureDefaults ? 'Default TTD & Kop Surat Klinik' : '',
+                  backupPreview.counts.hasKamtibSignatureDefaults ? 'Default TTD & Kop Surat Kamtib' : '',
                   backupPreview.counts.hasLaporanConfig ? 'Template Formulir Laporan Bulanan' : '',
                   `Tema (${backupPreview.counts.theme})`,
                 ]

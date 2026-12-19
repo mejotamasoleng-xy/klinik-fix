@@ -3424,6 +3424,7 @@ export async function restoreAllTables(payload: {
   observasi?: ObservasiInsert[];
   observasiLogs?: ObservasiLogInsert[];
   riwayatPindahKamar?: RiwayatPindahKamarInsert[];
+  pelanggaranWbp?: PelanggaranWbpInsert[];
   hasCatatanKamar11InPayload?: boolean;
 }) {
   if (!db) {
@@ -3448,10 +3449,25 @@ export async function restoreAllTables(payload: {
       return row;
     });
     const wbpIdSet = new Set(memoryStore.wbp.map((w) => w.id));
-    memoryStore.pelanggaranWbp = memoryStore.pelanggaranWbp.map((p) => ({
-      ...p,
-      wbpId: p.wbpId && wbpIdSet.has(p.wbpId) ? p.wbpId : null,
-    }));
+    if (payload.pelanggaranWbp !== undefined) {
+      memoryStore.pelanggaranWbp = payload.pelanggaranWbp.map((p) => ({
+        id: p.id,
+        wbpId: p.wbpId && wbpIdSet.has(p.wbpId) ? p.wbpId : null,
+        namaWbp: p.namaWbp,
+        nik: p.nik ?? '',
+        tanggal: p.tanggal,
+        keterangan: p.keterangan,
+        petugas: p.petugas,
+        dibuatPada: p.dibuatPada,
+        diubahPada: p.diubahPada ?? '',
+        createdAt: p.createdAt ?? new Date(),
+      }));
+    } else {
+      memoryStore.pelanggaranWbp = memoryStore.pelanggaranWbp.map((p) => ({
+        ...p,
+        wbpId: p.wbpId && wbpIdSet.has(p.wbpId) ? p.wbpId : null,
+      }));
+    }
     if (payload.riwayatPindahKamar !== undefined) {
       memoryStore.riwayatPindahKamar = payload.riwayatPindahKamar.map((l) => ({
         id: l.id,
@@ -3679,10 +3695,25 @@ export async function restoreAllTables(payload: {
         if (payload.stokObatMutasi && payload.stokObatMutasi.length > 0) {
           await insertInChunks(stokObatMutasi, payload.stokObatMutasi);
         }
+        const incomingWbpIdSet = new Set(incomingWbpIds);
         if (payload.riwayatPindahKamar !== undefined) {
           await tx.delete(riwayatPindahKamar);
           if (payload.riwayatPindahKamar.length > 0) {
-            await insertInChunks(riwayatPindahKamar, payload.riwayatPindahKamar);
+            const sanitizedRoomLogs = payload.riwayatPindahKamar.map((r) => ({
+              ...r,
+              wbpId: r.wbpId && incomingWbpIdSet.has(r.wbpId) ? r.wbpId : null,
+            }));
+            await insertInChunks(riwayatPindahKamar, sanitizedRoomLogs);
+          }
+        }
+        if (payload.pelanggaranWbp !== undefined) {
+          await tx.delete(pelanggaranWbp);
+          if (payload.pelanggaranWbp.length > 0) {
+            const sanitizedViolations = payload.pelanggaranWbp.map((v) => ({
+              ...v,
+              wbpId: v.wbpId && incomingWbpIdSet.has(v.wbpId) ? v.wbpId : null,
+            }));
+            await insertInChunks(pelanggaranWbp, sanitizedViolations);
           }
         }
 
