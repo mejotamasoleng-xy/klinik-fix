@@ -5,30 +5,34 @@
 
 import React, { useState, useMemo, useEffect } from 'react';
 import {
-  ShieldAlert,
-  Users,
-  CheckCircle,
   AlertTriangle,
   Download,
+  FileDown,
   Printer,
   Edit2,
   Save,
-  Search,
-  Filter,
 } from 'lucide-react';
+import PageHeader from './ui/PageHeader';
+import KpiStrip from './ui/KpiStrip';
 import { WbpItem } from '../types';
 import { store, useStoreSync } from '../lib/storage';
 import { exportDaftarPanggilBpjsToExcel } from '../lib/excelExport';
+import {
+  exportBpjsDaftarPanggilF4Pdf,
+  getBpjsDaftarPanggilWbp,
+  printBpjsDaftarPanggilF4,
+} from '../lib/bpjsChecklistReport';
+import { showToast } from '../lib/feedback';
 
 export default function BpjsDashboard() {
   const storeVersion = useStoreSync();
   const [wbpList, setWbpList] = useState<WbpItem[]>(() => store.getWbpList());
   const [activeTab, setActiveTab] = useState<'ringkasan' | 'panggil' | 'semua'>('ringkasan');
-  const [searchQuery, setSearchQuery] = useState('');
   const [editingId, setEditingId] = useState<string | null>(null);
   const [editKendala, setEditKendala] = useState('');
   const [editDasarPbi, setEditDasarPbi] = useState('');
   const [editBatch, setEditBatch] = useState('');
+  const [isExportingPdf, setIsExportingPdf] = useState(false);
 
   const reloadData = () => {
     setWbpList(store.getWbpList());
@@ -68,9 +72,9 @@ export default function BpjsDashboard() {
   const excludedCount = countByBatch['Tidak masuk batch'] || 0;
   const percentageRegistered = totalWbp > 0 ? ((registeredCount / totalWbp) * 100).toFixed(1) : '0';
 
-  // WBP Belum Masuk Batch (Daftar Panggil)
+  // WBP Belum Masuk Batch (Daftar Panggil, urut abjad A-Z)
   const daftarPanggil = useMemo(() => {
-    return wbpList.filter((w) => w.batch_bpjs === 'Belum masuk batch');
+    return getBpjsDaftarPanggilWbp(wbpList);
   }, [wbpList]);
 
   // Kendala terbanyak breakdown
@@ -103,10 +107,20 @@ export default function BpjsDashboard() {
   };
 
   const handlePrintDaftarPanggil = () => {
-    setActiveTab('panggil');
-    setTimeout(() => {
-      window.print();
-    }, 150);
+    printBpjsDaftarPanggilF4(wbpList);
+  };
+
+  const handleDownloadPdfDaftarPanggil = async () => {
+    if (isExportingPdf) return;
+    setIsExportingPdf(true);
+    try {
+      await exportBpjsDaftarPanggilF4Pdf(wbpList);
+      showToast('PDF Daftar Panggil BPJS (F4) berhasil diunduh.', 'success');
+    } catch {
+      showToast('Gagal membuat file PDF Daftar Panggil BPJS.', 'error');
+    } finally {
+      setIsExportingPdf(false);
+    }
   };
 
   const handleExportDaftarPanggil = () => {
@@ -115,152 +129,154 @@ export default function BpjsDashboard() {
 
   return (
     <div className="space-y-6">
-      {/* Top Banner */}
-      <div className="bg-white dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-800 p-4 shadow-xs">
-        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
-          <div>
-            <div className="flex items-center gap-2">
-              <ShieldAlert className="w-5 h-5 text-teal-700 dark:text-teal-400" />
-              <h2 className="text-base font-bold text-slate-900 dark:text-white">
-                Dashboard Pengalihan Faskes BPJS Kesehatan WBP
-              </h2>
-            </div>
-            <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-              Monitoring pengalihan faskes ke Klinik Lapas Dompu & inventarisasi daftar panggil
-            </p>
-          </div>
-
-          <div className="flex items-center gap-2">
+      <PageHeader
+        eyebrow="Analisis & Laporan"
+        title="Kepesertaan &amp; Pengalihan Faskes BPJS"
+        description="Monitoring pengalihan faskes ke Klinik Pratama Lapas Dompu dan inventarisasi daftar panggil WBP."
+        meta={
+          <span className="font-mono tabular-nums">
+            {registeredCount}/{totalWbp} teralihkan ({percentageRegistered}%)
+          </span>
+        }
+        actions={
+          <>
             <button
               type="button"
               onClick={handlePrintDaftarPanggil}
-              className="px-3 py-1.5 bg-slate-100 hover:bg-slate-200 dark:bg-slate-800 text-slate-800 dark:text-slate-200 text-xs font-semibold rounded-lg flex items-center gap-1.5 transition-colors"
+              className="px-3.5 py-2 bg-white hover:bg-slate-50 dark:bg-slate-800 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 text-xs font-medium rounded-lg inline-flex items-center gap-1.5 transition-colors border border-slate-200 dark:border-slate-700 whitespace-nowrap shrink-0"
             >
-              <Printer className="w-3.5 h-3.5 text-teal-600" />
-              <span>Cetak Daftar Panggil</span>
+              <Printer className="w-3.5 h-3.5 text-slate-500 shrink-0" />
+              <span>Cetak Daftar Panggil (F4)</span>
+            </button>
+            <button
+              type="button"
+              onClick={handleDownloadPdfDaftarPanggil}
+              disabled={isExportingPdf}
+              className="px-3.5 py-2 bg-teal-700 hover:bg-teal-800 disabled:opacity-60 text-white text-xs font-semibold rounded-lg inline-flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0"
+            >
+              <FileDown className="w-3.5 h-3.5 shrink-0" />
+              <span>{isExportingPdf ? 'Menyiapkan PDF...' : 'Unduh PDF (F4)'}</span>
             </button>
             <button
               type="button"
               onClick={handleExportDaftarPanggil}
-              className="px-3.5 py-1.5 bg-teal-700 hover:bg-teal-800 text-white text-xs font-semibold rounded-lg flex items-center gap-1.5 transition-colors shadow-xs"
+              className="px-3.5 py-2 bg-white hover:bg-slate-50 dark:bg-slate-800 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 text-xs font-medium rounded-lg inline-flex items-center gap-1.5 transition-colors border border-slate-200 dark:border-slate-700 whitespace-nowrap shrink-0"
             >
-              <Download className="w-3.5 h-3.5" />
-              <span>Unduh Excel Daftar Panggil</span>
+              <Download className="w-3.5 h-3.5 text-slate-500 shrink-0" />
+              <span>Unduh Excel</span>
+            </button>
+          </>
+        }
+        toolbar={
+          <div className="inline-flex items-center bg-slate-100 dark:bg-slate-800 rounded-lg p-0.5 border border-slate-200 dark:border-slate-700 text-xs">
+            <button
+              type="button"
+              onClick={() => setActiveTab('ringkasan')}
+              className={`px-3 py-1.5 rounded-md font-medium transition-colors whitespace-nowrap shrink-0 ${
+                activeTab === 'ringkasan'
+                  ? 'bg-white dark:bg-slate-900 text-teal-700 dark:text-teal-300 shadow-2xs font-semibold'
+                  : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
+              }`}
+            >
+              Ringkasan &amp; Analisis Batch
+            </button>
+            <button
+              type="button"
+              onClick={() => setActiveTab('panggil')}
+              className={`px-3 py-1.5 rounded-md font-medium transition-colors inline-flex items-center gap-2 whitespace-nowrap shrink-0 ${
+                activeTab === 'panggil'
+                  ? 'bg-white dark:bg-slate-900 text-amber-700 dark:text-amber-300 shadow-2xs font-semibold'
+                  : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
+              }`}
+            >
+              <span>Daftar Panggil WBP</span>
+              <span className="font-mono tabular-nums text-[11px] font-semibold opacity-80">
+                {pendingCount}
+              </span>
             </button>
           </div>
-        </div>
+        }
+      />
 
-        {/* Tab switcher */}
-        <div className="flex items-center gap-1 mt-4 pt-3 border-t border-slate-100 dark:border-slate-800 text-xs">
-          <button
-            type="button"
-            onClick={() => setActiveTab('ringkasan')}
-            className={`px-3 py-1.5 rounded-lg font-semibold transition-colors ${
-              activeTab === 'ringkasan'
-                ? 'bg-teal-50 dark:bg-teal-950/60 text-teal-800 dark:text-teal-300 border border-teal-200 dark:border-teal-800'
-                : 'text-slate-600 dark:text-slate-400 hover:text-slate-900'
-            }`}
-          >
-            Ringkasan & Analisis Batch
-          </button>
-          <button
-            type="button"
-            onClick={() => setActiveTab('panggil')}
-            className={`px-3 py-1.5 rounded-lg font-semibold transition-colors flex items-center gap-1.5 ${
-              activeTab === 'panggil'
-                ? 'bg-amber-50 dark:bg-amber-950/60 text-amber-800 dark:text-amber-300 border border-amber-200 dark:border-amber-800'
-                : 'text-slate-600 dark:text-slate-400 hover:text-slate-900'
-            }`}
-          >
-            <span>Daftar Panggil WBP</span>
-            <span className="px-1.5 py-0.5 rounded-full text-[10px] bg-amber-200 dark:bg-amber-800 text-amber-900 dark:text-amber-100 font-bold tabular-nums">
-              {pendingCount}
-            </span>
-          </button>
-        </div>
-      </div>
-
-      {/* KPI CARDS */}
-      <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
-        <div className="p-4 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 shadow-xs">
-          <span className="text-[11px] font-semibold uppercase text-slate-400 block">Total WBP Aktif</span>
-          <span className="text-2xl font-bold font-mono text-slate-900 dark:text-white mt-1 block">
-            {totalWbp} Orang
-          </span>
-          <span className="text-[11px] text-slate-500 mt-0.5 block">100% populasi lapas</span>
-        </div>
-
-        <div className="p-4 rounded-xl bg-teal-50/60 dark:bg-teal-950/30 border border-teal-200 dark:border-teal-900/60 shadow-xs">
-          <span className="text-[11px] font-semibold uppercase text-teal-700 dark:text-teal-400 block">
-            Sudah Masuk Batch BPJS
-          </span>
-          <span className="text-2xl font-bold font-mono text-teal-800 dark:text-teal-300 mt-1 block">
-            {registeredCount} Orang
-          </span>
-          <span className="text-[11px] text-teal-600 dark:text-teal-400 mt-0.5 block font-semibold">
-            {percentageRegistered}% telah teralihkan
-          </span>
-        </div>
-
-        <div className="p-4 rounded-xl bg-amber-50/60 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-900/60 shadow-xs">
-          <span className="text-[11px] font-semibold uppercase text-amber-700 dark:text-amber-400 block">
-            Belum Masuk Batch
-          </span>
-          <span className="text-2xl font-bold font-mono text-amber-800 dark:text-amber-300 mt-1 block">
-            {pendingCount} Orang
-          </span>
-          <span className="text-[11px] text-amber-600 dark:text-amber-400 mt-0.5 block font-medium">
-            Perlu dipanggil & didaftarkan
-          </span>
-        </div>
-
-        <div className="p-4 rounded-xl bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-800 shadow-xs">
-          <span className="text-[11px] font-semibold uppercase text-slate-400 block">Tidak Masuk Batch</span>
-          <span className="text-2xl font-bold font-mono text-slate-700 dark:text-slate-300 mt-1 block">
-            {excludedCount} Orang
-          </span>
-          <span className="text-[11px] text-slate-400 mt-0.5 block">NIK ganda / bukan 16 digit</span>
-        </div>
-      </div>
+      <KpiStrip
+        columns={4}
+        items={[
+          {
+            id: 'total',
+            label: 'Total WBP aktif',
+            value: totalWbp,
+            unit: 'orang',
+            hint: '100% populasi terdata',
+          },
+          {
+            id: 'registered',
+            label: 'Sudah masuk batch BPJS',
+            value: registeredCount,
+            unit: 'orang',
+            tone: 'teal',
+            hint: `${percentageRegistered}% telah teralihkan`,
+          },
+          {
+            id: 'pending',
+            label: 'Belum masuk batch',
+            value: pendingCount,
+            unit: 'orang',
+            tone: pendingCount > 0 ? 'amber' : 'default',
+            hint: 'Perlu dipanggil & didaftarkan',
+            onClick: () => setActiveTab('panggil'),
+            actionLabel: 'Lihat daftar →',
+          },
+          {
+            id: 'excluded',
+            label: 'Tidak masuk batch',
+            value: excludedCount,
+            unit: 'orang',
+            hint: 'NIK ganda / bukan 16 digit',
+          },
+        ]}
+      />
 
       {/* TAB CONTENT: RINGKASAN */}
       {activeTab === 'ringkasan' && (
         <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
-          {/* Left: Batch Breakdown Cards */}
-          <div className="lg:col-span-7 space-y-4">
-            <div className="bg-white dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-800 p-5 shadow-xs">
-              <h3 className="text-sm font-bold text-slate-900 dark:text-white mb-3">
-                Rincian Jumlah WBP Berdasarkan Batch Pengalihan
-              </h3>
+          {/* Left: Batch Breakdown */}
+          <div className="lg:col-span-7">
+            <div className="bg-white dark:bg-slate-900 rounded-xl border border-slate-200/90 dark:border-slate-800 overflow-hidden">
+              <div className="px-5 py-3.5 border-b border-slate-100 dark:border-slate-800 flex items-center justify-between">
+                <h3 className="text-sm font-bold text-slate-900 dark:text-white tracking-tight">
+                  Rincian Jumlah WBP Berdasarkan Batch Pengalihan
+                </h3>
+                <span className="text-xs font-mono tabular-nums text-slate-500 dark:text-slate-400">
+                  {batches.length} batch
+                </span>
+              </div>
 
-              <div className="space-y-2">
+              <div className="divide-y divide-slate-100 dark:divide-slate-800">
                 {batches.map((b) => {
                   const count = countByBatch[b.nama] || 0;
                   const pct = totalWbp > 0 ? ((count / totalWbp) * 100).toFixed(1) : '0';
                   return (
                     <div
                       key={b.nama}
-                      className="p-3 rounded-lg border flex items-center justify-between text-xs"
-                      style={{
-                        backgroundColor: `${b.warna}22`,
-                        borderColor: `${b.warna}88`,
-                      }}
+                      className="px-5 py-3 flex items-center justify-between text-xs hover:bg-slate-50/70 dark:hover:bg-slate-800/40 transition-colors"
                     >
-                      <div className="flex items-center gap-2.5">
+                      <div className="flex items-center gap-3 min-w-0">
                         <span
-                          className="w-3.5 h-3.5 rounded border shrink-0"
-                          style={{ backgroundColor: b.warna, borderColor: '#64748B' }}
+                          className="w-3 h-3 rounded-sm border border-slate-400/60 shrink-0"
+                          style={{ backgroundColor: b.warna }}
                         />
-                        <div>
-                          <div className="font-bold text-slate-900 dark:text-white">Batch {b.nama}</div>
-                          <div className="text-[11px] text-slate-500">{b.keterangan || 'Pengalihan Faskes'}</div>
+                        <div className="min-w-0">
+                          <div className="font-semibold text-slate-900 dark:text-white">Batch {b.nama}</div>
+                          <div className="text-[11px] text-slate-500 dark:text-slate-400 truncate">
+                            {b.keterangan || 'Pengalihan Faskes'}
+                          </div>
                         </div>
                       </div>
-                      <div className="text-right">
-                        <div className="font-mono font-bold text-slate-900 dark:text-white text-sm">
+                      <div className="text-right shrink-0 ml-3 font-mono tabular-nums">
+                        <div className="font-bold text-slate-900 dark:text-white text-sm">
                           {count} WBP
                         </div>
-                        <div className="text-[11px] text-slate-400">{pct}%</div>
+                        <div className="text-[11px] text-slate-500 dark:text-slate-400">{pct}%</div>
                       </div>
                     </div>
                   );
@@ -270,31 +286,36 @@ export default function BpjsDashboard() {
           </div>
 
           {/* Right: Kendala Terbanyak */}
-          <div className="lg:col-span-5 space-y-4">
-            <div className="bg-white dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-800 p-5 shadow-xs">
-              <h3 className="text-sm font-bold text-slate-900 dark:text-white mb-3 flex items-center gap-2">
-                <AlertTriangle className="w-4 h-4 text-amber-600" />
-                <span>Inventarisasi Kendala Pendaftaran BPJS</span>
-              </h3>
+          <div className="lg:col-span-5">
+            <div className="bg-white dark:bg-slate-900 rounded-xl border border-slate-200/90 dark:border-slate-800 overflow-hidden">
+              <div className="px-5 py-3.5 border-b border-slate-100 dark:border-slate-800 flex items-center justify-between">
+                <h3 className="text-sm font-bold text-slate-900 dark:text-white tracking-tight flex items-center gap-2">
+                  <AlertTriangle className="w-4 h-4 text-amber-600 dark:text-amber-400" />
+                  <span>Inventarisasi Kendala BPJS</span>
+                </h3>
+                <span className="text-xs font-mono tabular-nums text-slate-500 dark:text-slate-400">
+                  {kendalaCounts.length} kategori
+                </span>
+              </div>
 
               {kendalaCounts.length > 0 ? (
-                <div className="space-y-2 max-h-80 overflow-y-auto">
+                <div className="divide-y divide-slate-100 dark:divide-slate-800 max-h-96 overflow-y-auto">
                   {kendalaCounts.map(([kendala, count]) => (
                     <div
                       key={kendala}
-                      className="p-2.5 rounded-lg bg-amber-50/60 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-900/60 text-xs flex items-center justify-between"
+                      className="px-5 py-2.5 text-xs flex items-center justify-between gap-3 hover:bg-slate-50/70 dark:hover:bg-slate-800/40"
                     >
-                      <span className="font-medium text-amber-900 dark:text-amber-200 pr-2">
+                      <span className="font-medium text-slate-800 dark:text-slate-200">
                         {kendala}
                       </span>
-                      <span className="font-bold font-mono px-2 py-0.5 rounded bg-amber-200 dark:bg-amber-800 text-amber-900 dark:text-amber-100 shrink-0">
+                      <span className="font-bold font-mono tabular-nums text-amber-700 dark:text-amber-400 shrink-0">
                         {count} WBP
                       </span>
                     </div>
                   ))}
                 </div>
               ) : (
-                <p className="text-xs text-slate-400 italic">Belum ada kendala tercatat</p>
+                <p className="p-6 text-xs text-slate-400 italic text-center">Belum ada kendala tercatat</p>
               )}
             </div>
           </div>
@@ -310,7 +331,7 @@ export default function BpjsDashboard() {
                 Daftar Panggil WBP Belum Masuk Batch BPJS ({daftarPanggil.length} Orang)
               </h3>
               <p className="text-xs text-slate-500 dark:text-slate-400">
-                Gunakan daftar ini untuk pemanggilan WBP ke ruang registrasi / pemeriksaan NIK
+                Urut abjad A–Z untuk pemanggilan WBP ke ruang registrasi / pemeriksaan NIK
               </p>
             </div>
           </div>
@@ -334,14 +355,14 @@ export default function BpjsDashboard() {
                     const isEditing = editingId === w.id;
                     return (
                       <tr key={w.id} className="hover:bg-slate-50 dark:hover:bg-slate-800/40">
-                        <td className="py-2.5 px-3 text-center text-slate-400 font-mono">
+                        <td className="py-2.5 px-3 text-center text-slate-400 font-mono tabular-nums">
                           {idx + 1}
                         </td>
                         <td className="py-2.5 px-4 whitespace-nowrap">
                           <div className="font-bold text-slate-900 dark:text-white">{w.nama}</div>
-                          <div className="text-[11px] text-slate-500 font-mono">{w.no_reg_instansi}</div>
+                          <div className="text-[11px] text-slate-500 font-mono tabular-nums">{w.no_reg_instansi}</div>
                         </td>
-                        <td className="py-2.5 px-3 font-mono text-slate-800 dark:text-slate-200 whitespace-nowrap">
+                        <td className="py-2.5 px-3 font-mono tabular-nums text-slate-800 dark:text-slate-200 whitespace-nowrap">
                           {w.nik || '-'}
                         </td>
                         <td className="py-2.5 px-3 whitespace-nowrap">

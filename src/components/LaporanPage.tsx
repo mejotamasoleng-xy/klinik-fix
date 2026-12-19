@@ -50,6 +50,7 @@ import {
 } from '../lib/laporan/types';
 import LaporanPreviewModal from './LaporanPreviewModal';
 import LaporanTemplateFallback from './LaporanTemplateFallback';
+import PageHeader from './ui/PageHeader';
 
 async function saveBlobFile(blob: Blob, fileName: string) {
   try {
@@ -176,6 +177,16 @@ export default function LaporanPage() {
   useEffect(() => {
     saveSafeFormFields(forms);
   }, [forms]);
+
+  useEffect(() => {
+    const handleFieldsUpdated = () => {
+      setForms(loadSafeFormFields());
+    };
+    window.addEventListener('klinik:laporan-fields-updated', handleFieldsUpdated);
+    return () => {
+      window.removeEventListener('klinik:laporan-fields-updated', handleFieldsUpdated);
+    };
+  }, []);
 
   // Inspeksi template yang sudah dimuat secara asinkron untuk mendeteksi slot foto & variabel
   const [inspections, setInspections] = useState<Partial<Record<ReportKey, TemplateInspection>>>({});
@@ -758,38 +769,40 @@ export default function LaporanPage() {
     rehabTotal !== null && rehabNames.length !== rehabTotal;
 
   return (
-    <div className="space-y-5">
-      {/* Header Atas & Tombol Utama Buat Semua Laporan */}
-      <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-4 sm:p-5 flex flex-col md:flex-row md:items-center justify-between gap-4 shadow-xs">
-        <div className="space-y-1">
-          <div className="flex items-center gap-2">
-            <h1 className="text-lg sm:text-xl font-bold text-slate-900 dark:text-white tracking-tight">
-              Pembuat Laporan Bulanan (.docx)
-            </h1>
-            {templateState.bundle && (
-              <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[11px] font-semibold bg-emerald-50 dark:bg-emerald-950/60 text-emerald-700 dark:text-emerald-300 border border-emerald-200 dark:border-emerald-800">
-                <CheckCircle2 className="w-3 h-3" />
-                Template Siap
-              </span>
-            )}
-          </div>
-          <p className="text-xs text-slate-500 dark:text-slate-400">
-            Seluruh pengisian teks, pemotongan foto, kolase, dan pembuatan dokumen Word berjalan 100% di browser tanpa mengirim data ke server.
-          </p>
-        </div>
-
-        <button
-          type="button"
-          disabled={loadingTemplates || !templateState.bundle || busyAction !== null}
-          onClick={() => void handleGenerateAllMonthly()}
-          className="inline-flex items-center justify-center gap-2 px-4 py-2.5 rounded-xl text-xs sm:text-sm font-bold bg-teal-600 text-white hover:bg-teal-700 disabled:opacity-50 disabled:cursor-not-allowed shadow-xs transition-colors shrink-0"
-        >
-          <FileArchive className="w-4 h-4" />
-          {busyAction === 'batch'
-            ? 'Menyusun Paket ZIP…'
-            : 'Buat semua laporan bulan ini'}
-        </button>
-      </div>
+    <div className="space-y-6">
+      <PageHeader
+        eyebrow="Analisis & Laporan"
+        title="Pembuat Laporan Bulanan (.docx)"
+        meta={
+          templateState.bundle ? (
+            <span className="text-emerald-700 dark:text-emerald-400 font-medium">
+              Template {templateState.presentKeys.length}/6 siap
+            </span>
+          ) : loadingTemplates ? (
+            <span>Memuat template…</span>
+          ) : (
+            <span className="text-amber-700 dark:text-amber-400 font-medium">
+              Template {templateState.presentKeys.length}/6 tersedia
+            </span>
+          )
+        }
+        description="Seluruh pengisian teks, pemotongan foto, kolase, dan pembuatan dokumen Word berjalan 100% di browser tanpa mengirim data ke server."
+        actions={
+          <button
+            type="button"
+            disabled={loadingTemplates || !templateState.bundle || busyAction !== null}
+            onClick={() => void handleGenerateAllMonthly()}
+            className="inline-flex items-center justify-center gap-2 px-4 py-2 rounded-lg text-xs font-semibold bg-teal-700 text-white hover:bg-teal-800 disabled:opacity-50 disabled:cursor-not-allowed transition-colors shrink-0"
+          >
+            <FileArchive className="w-4 h-4" />
+            <span>
+              {busyAction === 'batch'
+                ? 'Menyusun Paket ZIP…'
+                : 'Buat semua laporan bulan ini'}
+            </span>
+          </button>
+        }
+      />
 
       {/* Notifikasi / Error */}
       {toastMsg && (
@@ -809,15 +822,25 @@ export default function LaporanPage() {
       {/* Layout Utama: Sidebar Sub-Menu Laporan + Konten */}
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 items-start">
         {/* Sidebar Sub-Navigasi Laporan */}
-        <aside className="lg:col-span-3 rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-2.5 space-y-1">
-          <div className="px-2.5 py-1.5 text-[10px] font-bold uppercase tracking-wider text-slate-400 dark:text-slate-500">
-            Jenis Laporan (5)
+        <aside className="lg:col-span-3 rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-2.5 space-y-1">
+          <div className="px-2.5 py-1.5 text-xs font-semibold text-slate-500 dark:text-slate-400">
+            Jenis Laporan ({REPORT_DEFINITIONS.length})
           </div>
 
-          <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-1 gap-1">
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-1 gap-1">
             {REPORT_DEFINITIONS.map((def) => {
               const isSelected = activeSubTab === def.key;
               const status = readinessByReport[def.key];
+              const readinessLabel = status.valid
+                ? status.photosFull
+                  ? 'Lengkap'
+                  : 'Foto kurang'
+                : 'Belum siap';
+              const readinessClass = status.valid
+                ? status.photosFull
+                  ? 'text-emerald-700 dark:text-emerald-400'
+                  : 'text-amber-700 dark:text-amber-400'
+                : 'text-slate-400 dark:text-slate-500';
               return (
                 <button
                   key={def.key}
@@ -826,9 +849,9 @@ export default function LaporanPage() {
                     setActiveSubTab(def.key);
                     setErrorBanner(null);
                   }}
-                  className={`w-full flex items-center justify-between gap-2 px-3 py-2.5 rounded-xl text-left text-xs transition-colors ${
+                  className={`w-full flex items-center justify-between gap-2 px-3 py-2 rounded-lg text-left text-xs transition-colors ${
                     isSelected
-                      ? 'bg-teal-50 dark:bg-teal-950/60 text-teal-800 dark:text-teal-200 font-bold border border-teal-200/80 dark:border-teal-800/70'
+                      ? 'bg-teal-50 dark:bg-teal-950/60 text-teal-800 dark:text-teal-200 font-semibold border border-teal-200/80 dark:border-teal-800/70'
                       : 'text-slate-600 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800/70 font-medium border border-transparent'
                   }`}
                 >
@@ -841,6 +864,7 @@ export default function LaporanPage() {
                     <span className="truncate">{def.title}</span>
                   </div>
                   <span
+                    className={`text-[10px] font-medium shrink-0 tabular-nums ${readinessClass}`}
                     title={
                       status.valid
                         ? status.photosFull
@@ -848,14 +872,9 @@ export default function LaporanPage() {
                           : 'Data siap, foto belum lengkap'
                         : 'Tanggal atau field wajib belum lengkap'
                     }
-                    className={`w-2 h-2 rounded-full shrink-0 ${
-                      status.valid
-                        ? status.photosFull
-                          ? 'bg-emerald-500'
-                          : 'bg-amber-400'
-                        : 'bg-slate-300 dark:bg-slate-600'
-                    }`}
-                  />
+                  >
+                    {readinessLabel}
+                  </span>
                 </button>
               );
             })}
@@ -867,9 +886,9 @@ export default function LaporanPage() {
                   setActiveSubTab('template');
                   setErrorBanner(null);
                 }}
-                className={`w-full flex items-center justify-between gap-2 px-3 py-2.5 rounded-xl text-left text-xs transition-colors ${
+                className={`w-full flex items-center justify-between gap-2 px-3 py-2 rounded-lg text-left text-xs transition-colors ${
                   activeSubTab === 'template'
-                    ? 'bg-amber-50 dark:bg-amber-950/50 text-amber-800 dark:text-amber-300 font-bold border border-amber-200 dark:border-amber-800'
+                    ? 'bg-amber-50 dark:bg-amber-950/50 text-amber-800 dark:text-amber-300 font-semibold border border-amber-200 dark:border-amber-800'
                     : 'text-amber-700 dark:text-amber-400 hover:bg-amber-50/60 dark:hover:bg-amber-950/30 font-medium border border-transparent'
                 }`}
               >
@@ -877,26 +896,11 @@ export default function LaporanPage() {
                   <Settings2 className="w-4 h-4 shrink-0" />
                   <span className="truncate">Template</span>
                 </div>
-                <span className="text-[10px] font-bold px-1.5 py-0.5 rounded bg-amber-100 dark:bg-amber-900/60 tabular-nums">
+                <span className="text-[11px] font-mono font-semibold tabular-nums">
                   {templateState.presentKeys.length}/6
                 </span>
               </button>
             )}
-          </div>
-
-          <div className="pt-2 mt-2 border-t border-slate-100 dark:border-slate-800 px-2.5 pb-1 space-y-1 text-[11px] text-slate-400 dark:text-slate-500">
-            <div className="flex items-center gap-1.5">
-              <span className="w-2 h-2 rounded-full bg-emerald-500" />
-              <span>Data & foto lengkap</span>
-            </div>
-            <div className="flex items-center gap-1.5">
-              <span className="w-2 h-2 rounded-full bg-amber-400" />
-              <span>Data siap, foto kurang</span>
-            </div>
-            <div className="flex items-center gap-1.5">
-              <span className="w-2 h-2 rounded-full bg-slate-300 dark:bg-slate-600" />
-              <span>Belum siap dibuat</span>
-            </div>
           </div>
         </aside>
 
@@ -1365,7 +1369,7 @@ export default function LaporanPage() {
                     )}
                   </div>
 
-                  <div className="flex flex-wrap items-center gap-2.5 w-full sm:w-auto">
+                  <div className="flex flex-wrap items-center gap-2 w-full sm:w-auto">
                     <button
                       type="button"
                       disabled={
@@ -1374,10 +1378,10 @@ export default function LaporanPage() {
                         busyAction !== null
                       }
                       onClick={() => void runActiveReportAction('preview')}
-                      className="flex-1 sm:flex-initial inline-flex items-center justify-center gap-1.5 px-3.5 py-2.5 rounded-xl text-xs font-bold border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-700 disabled:opacity-45 disabled:cursor-not-allowed"
+                      className="flex-1 sm:flex-initial inline-flex items-center justify-center gap-1.5 px-3 py-2 rounded-lg text-xs font-medium border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-700 disabled:opacity-45 disabled:cursor-not-allowed transition-colors"
                     >
-                      <Eye className="w-4 h-4" />
-                      Pratinjau
+                      <Eye className="w-3.5 h-3.5" />
+                      <span>Pratinjau</span>
                     </button>
 
                     <button
@@ -1388,10 +1392,10 @@ export default function LaporanPage() {
                         busyAction !== null
                       }
                       onClick={() => void runActiveReportAction('pdf')}
-                      className="flex-1 sm:flex-initial inline-flex items-center justify-center gap-1.5 px-3.5 py-2.5 rounded-xl text-xs font-bold border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-700 disabled:opacity-45 disabled:cursor-not-allowed"
+                      className="flex-1 sm:flex-initial inline-flex items-center justify-center gap-1.5 px-3 py-2 rounded-lg text-xs font-medium border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-700 disabled:opacity-45 disabled:cursor-not-allowed transition-colors"
                     >
-                      <Printer className="w-4 h-4" />
-                      {busyAction === 'pdf' ? 'Menyiapkan PDF…' : 'Simpan PDF'}
+                      <Printer className="w-3.5 h-3.5" />
+                      <span>{busyAction === 'pdf' ? 'Menyiapkan PDF…' : 'Simpan PDF'}</span>
                     </button>
 
                     <button
@@ -1402,10 +1406,10 @@ export default function LaporanPage() {
                         busyAction !== null
                       }
                       onClick={() => void runActiveReportAction('word')}
-                      className="flex-1 sm:flex-initial inline-flex items-center justify-center gap-1.5 px-4 py-2.5 rounded-xl text-xs font-bold bg-teal-600 text-white hover:bg-teal-700 disabled:opacity-45 disabled:cursor-not-allowed shadow-xs"
+                      className="flex-1 sm:flex-initial inline-flex items-center justify-center gap-1.5 px-4 py-2 rounded-lg text-xs font-semibold bg-teal-700 text-white hover:bg-teal-800 disabled:opacity-45 disabled:cursor-not-allowed transition-colors"
                     >
-                      <Download className="w-4 h-4" />
-                      {busyAction === 'word' ? 'Membuat Word…' : 'Unduh Word'}
+                      <Download className="w-3.5 h-3.5" />
+                      <span>{busyAction === 'word' ? 'Membuat Word…' : 'Unduh Word'}</span>
                     </button>
                   </div>
                 </div>

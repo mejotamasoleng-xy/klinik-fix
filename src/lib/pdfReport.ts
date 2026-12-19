@@ -17,10 +17,12 @@ export interface ReportTableSection {
   columnWidths?: Record<number, number>;
   alignRightCols?: number[];
   alignCenterCols?: number[];
+  noWrapCols?: number[];
   emptyMessage?: string;
 }
 
 export interface SignatureConfig {
+  portal?: 'klinik' | 'kamtib';
   showLeft?: boolean;
   leftTitle?: string;
   leftRole?: string;
@@ -37,6 +39,7 @@ export interface CleanReportOptions {
   subtitle?: string;
   periode?: string;
   orientation?: 'portrait' | 'landscape';
+  paperSize?: 'a4' | 'f4';
   fileName?: string;
   infoGrid?: ReportInfoItem[];
   tables: ReportTableSection[];
@@ -53,6 +56,13 @@ export interface SavedSignatureDefaults {
 }
 
 const SIGNATURE_DEFAULTS_STORAGE_KEY = 'klinik_dompu_signature_defaults_v1';
+const KAMTIB_SIGNATURE_DEFAULTS_STORAGE_KEY = 'kamtib_dompu_signature_defaults_v1';
+
+function getSignatureStorageKey(portal?: 'klinik' | 'kamtib'): string {
+  return portal === 'kamtib'
+    ? KAMTIB_SIGNATURE_DEFAULTS_STORAGE_KEY
+    : SIGNATURE_DEFAULTS_STORAGE_KEY;
+}
 
 export function getDefaultIndoDate(): string {
   return new Date().toLocaleDateString('id-ID', {
@@ -63,9 +73,9 @@ export function getDefaultIndoDate(): string {
   });
 }
 
-export function loadSavedSignatureDefaults(): SavedSignatureDefaults {
+export function loadSavedSignatureDefaults(portal?: 'klinik' | 'kamtib'): SavedSignatureDefaults {
   try {
-    const raw = localStorage.getItem(SIGNATURE_DEFAULTS_STORAGE_KEY);
+    const raw = localStorage.getItem(getSignatureStorageKey(portal));
     if (!raw) return {};
     return JSON.parse(raw) as SavedSignatureDefaults;
   } catch {
@@ -73,9 +83,12 @@ export function loadSavedSignatureDefaults(): SavedSignatureDefaults {
   }
 }
 
-export function saveSignatureDefaults(defaults: SavedSignatureDefaults): void {
+export function saveSignatureDefaults(
+  defaults: SavedSignatureDefaults,
+  portal?: 'klinik' | 'kamtib'
+): void {
   try {
-    localStorage.setItem(SIGNATURE_DEFAULTS_STORAGE_KEY, JSON.stringify(defaults));
+    localStorage.setItem(getSignatureStorageKey(portal), JSON.stringify(defaults));
     if (typeof window !== 'undefined') {
       window.dispatchEvent(new CustomEvent('klinik:signature-defaults-updated'));
     }
@@ -84,9 +97,9 @@ export function saveSignatureDefaults(defaults: SavedSignatureDefaults): void {
   }
 }
 
-export function clearSavedSignatureDefaults(): void {
+export function clearSavedSignatureDefaults(portal?: 'klinik' | 'kamtib'): void {
   try {
-    localStorage.removeItem(SIGNATURE_DEFAULTS_STORAGE_KEY);
+    localStorage.removeItem(getSignatureStorageKey(portal));
     if (typeof window !== 'undefined') {
       window.dispatchEvent(new CustomEvent('klinik:signature-defaults-updated'));
     }
@@ -96,25 +109,33 @@ export function clearSavedSignatureDefaults(): void {
 }
 
 export function resolveSignatureWithDefaults(sig?: SignatureConfig): Required<SignatureConfig> {
-  const saved = loadSavedSignatureDefaults();
+  const portal: 'klinik' | 'kamtib' = sig?.portal === 'kamtib' ? 'kamtib' : 'klinik';
+  const saved = loadSavedSignatureDefaults(portal);
   const hasLeftFromReport = Boolean(sig?.leftRole || sig?.leftTitle || sig?.leftName || sig?.leftNip);
   const showLeft = sig?.showLeft !== undefined ? sig.showLeft : hasLeftFromReport;
+  const fallbackRightRole =
+    portal === 'kamtib' ? 'Kasi Administrasi Kamtib' : 'Dokter / Petugas Medis Klinik';
+  const fallbackRightNip =
+    portal === 'kamtib'
+      ? 'Seksi Kamtib Lapas Kelas IIB Dompu'
+      : 'Klinik Pratama Lapas Kelas IIB Dompu';
 
   return {
+    portal,
     showLeft,
     leftTitle: sig?.leftTitle ?? saved.leftTitle ?? 'Mengetahui,',
     leftRole: sig?.leftRole || 'Kepala Lembaga Pemasyarakatan Kelas IIB Dompu',
     leftName: sig?.leftName || saved.leftName || '( .................................................... )',
     leftNip: sig?.leftNip || saved.leftNip || 'NIP. .................................................',
     rightDate: sig?.rightDate || `Dompu, ${getDefaultIndoDate()}`,
-    rightRole: sig?.rightRole || 'Dokter / Petugas Medis Klinik',
+    rightRole: sig?.rightRole || fallbackRightRole,
     rightName: sig?.rightName || saved.rightName || '( .................................................... )',
-    rightNip: sig?.rightNip || saved.rightNip || 'Klinik Pratama Lapas Kelas IIB Dompu',
+    rightNip: sig?.rightNip || saved.rightNip || fallbackRightNip,
   };
 }
 
 export type SignaturePromptRequest = {
-  mode: 'pdf' | 'print';
+  mode: 'pdf' | 'print' | 'docx';
   options: CleanReportOptions;
 };
 
@@ -194,10 +215,11 @@ export async function exportReportToPdfDirect(options: CleanReportOptions): Prom
     import('jspdf-autotable'),
   ]);
   const orientation = options.orientation || 'portrait';
+  const paperSize = options.paperSize || 'a4';
   const doc = new jsPDF({
     orientation,
     unit: 'mm',
-    format: 'a4',
+    format: paperSize === 'f4' ? [215, 330] : 'a4',
   });
 
   const pageWidth = doc.internal.pageSize.getWidth();
@@ -350,6 +372,7 @@ export async function exportReportToPdfDirect(options: CleanReportOptions): Prom
                 [{ content: row[0], colSpan: tbl.headers.length, styles: { halign: 'center', fontStyle: 'italic' } }] as any
             ),
       theme: 'grid',
+      tableWidth: tbl.columnWidths ? usableWidth : 'auto',
       margin: { left: marginX, right: marginX },
       headStyles: {
         fillColor: [241, 245, 249],
@@ -459,6 +482,13 @@ export async function exportReportToPdfDirect(options: CleanReportOptions): Prom
  */
 export function printIsolatedReportDirect(options: CleanReportOptions): void {
   const orientation = options.orientation || 'portrait';
+  const paperSize = options.paperSize || 'a4';
+  const pageSizeCss =
+    paperSize === 'f4'
+      ? orientation === 'landscape'
+        ? '330mm 215mm'
+        : '215mm 330mm'
+      : `A4 ${orientation}`;
   const origin = window.location.origin;
   const emblemUrl = `${origin}/assets/emblem_imipas_hd.png`;
   const logoFallbackUrl = `${origin}/logo.png`;
@@ -481,6 +511,18 @@ export function printIsolatedReportDirect(options: CleanReportOptions): void {
 
   const tablesHtml = options.tables
     .map((tbl) => {
+      const hasExplicitWidths = Boolean(tbl.columnWidths && Object.keys(tbl.columnWidths).length > 0);
+      let colgroupHtml = '';
+      if (hasExplicitWidths && tbl.columnWidths) {
+        const rawWeights = tbl.headers.map((_, idx) =>
+          tbl.columnWidths![idx] && tbl.columnWidths![idx] > 0 ? tbl.columnWidths![idx] : 20
+        );
+        const totalW = rawWeights.reduce((acc, w) => acc + w, 0) || 1;
+        colgroupHtml = `<colgroup>${rawWeights
+          .map((w) => `<col style="width:${((w / totalW) * 100).toFixed(2)}%;" />`)
+          .join('')}</colgroup>`;
+      }
+
       const thHtml = tbl.headers
         .map((h, idx) => {
           const align = tbl.alignRightCols?.includes(idx)
@@ -488,9 +530,33 @@ export function printIsolatedReportDirect(options: CleanReportOptions): void {
             : tbl.alignCenterCols?.includes(idx)
             ? 'text-align:center;'
             : 'text-align:left;';
-          return `<th style="${align}">${escapeHtml(h)}</th>`;
+          const noWrap = tbl.noWrapCols?.includes(idx)
+            ? 'white-space:nowrap;word-break:normal;'
+            : '';
+          return `<th style="${align}${noWrap}">${escapeHtml(h)}</th>`;
         })
         .join('');
+
+      const formatCellLinesHtml = (rawCell: unknown) => {
+        const text = String(rawCell ?? '');
+        const lines = text.split(/\r?\n/);
+        if (lines.length === 1) {
+          return escapeHtml(text);
+        }
+        return lines
+          .map((line, lineIdx) => {
+            const trimmed = line.trim();
+            if (/^\[\d{2}\/\d{2}\/\d{4}(?:\s*[·•-]\s*\d{2}:\d{2}(?:\s*WITA)?)?\]$/.test(trimmed)) {
+              return `<div class="visit-date-line${lineIdx > 0 ? ' visit-date-gap' : ''}">${escapeHtml(trimmed.slice(1, -1))}</div>`;
+            }
+            const labelMatch = trimmed.match(/^(Keluhan|Diagnosis|Obat):\s*(.*)$/);
+            if (labelMatch) {
+              return `<div class="visit-detail-line"><span class="visit-detail-label">${escapeHtml(labelMatch[1])}:</span> ${escapeHtml(labelMatch[2])}</div>`;
+            }
+            return `<div>${escapeHtml(line)}</div>`;
+          })
+          .join('');
+      };
 
       const rowsHtml =
         tbl.rows.length > 0
@@ -504,8 +570,11 @@ export function printIsolatedReportDirect(options: CleanReportOptions): void {
                         : tbl.alignCenterCols?.includes(idx)
                         ? 'text-align:center;'
                         : 'text-align:left;';
-                      const formatted = escapeHtml(cell).replace(/\n/g, '<br/>');
-                      return `<td style="${align}">${formatted}</td>`;
+                      const noWrap = tbl.noWrapCols?.includes(idx)
+                        ? 'white-space:nowrap;word-break:normal;font-variant-numeric:tabular-nums;'
+                        : '';
+                      const formatted = formatCellLinesHtml(cell);
+                      return `<td style="${align}${noWrap}">${formatted}</td>`;
                     })
                     .join('')}</tr>`
               )
@@ -517,7 +586,8 @@ export function printIsolatedReportDirect(options: CleanReportOptions): void {
       return `
         <div class="table-section">
           ${tbl.sectionTitle ? `<div class="section-title">${escapeHtml(tbl.sectionTitle)}</div>` : ''}
-          <table>
+          <table${hasExplicitWidths ? ' class="fixed-cols"' : ''}>
+            ${colgroupHtml}
             <thead><tr>${thHtml}</tr></thead>
             <tbody>${rowsHtml}</tbody>
           </table>
@@ -568,7 +638,7 @@ export function printIsolatedReportDirect(options: CleanReportOptions): void {
   <title>${escapeHtml(options.title)}</title>
   <style>
     @page {
-      size: A4 ${orientation};
+      size: ${pageSizeCss};
       margin: 12mm 14mm;
     }
     * {
@@ -676,6 +746,27 @@ export function printIsolatedReportDirect(options: CleanReportOptions): void {
       border-collapse: collapse;
       font-size: 10px;
       page-break-inside: auto;
+    }
+    table.fixed-cols {
+      table-layout: fixed;
+    }
+    .visit-date-line {
+      font-weight: 700;
+      color: #0f766e;
+      font-size: 9.5px;
+      margin-bottom: 1px;
+    }
+    .visit-date-gap {
+      margin-top: 5px;
+      padding-top: 4px;
+      border-top: 1px dashed #cbd5e1;
+    }
+    .visit-detail-line {
+      margin-bottom: 1px;
+    }
+    .visit-detail-label {
+      font-weight: 700;
+      color: #334155;
     }
     thead {
       display: table-header-group;

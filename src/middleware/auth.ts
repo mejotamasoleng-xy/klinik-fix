@@ -7,8 +7,11 @@ import crypto from 'crypto';
 import type { Request, Response, NextFunction } from 'express';
 import { getSetting, setSetting } from '../db/queries.ts';
 
+export type AppRole = 'klinik' | 'kamtib';
+
 export interface AuthSessionPayload {
   sub: string;
+  role: AppRole;
   iat: number;
   exp: number;
 }
@@ -56,6 +59,26 @@ export function hashPasswordSha256(password: string): string {
   return crypto.createHash('sha256').update(password).digest('hex');
 }
 
+export function hashPasswordScrypt(password: string): string {
+  const salt = crypto.randomBytes(16).toString('hex');
+  const derived = crypto.scryptSync(password, salt, 64).toString('hex');
+  return `scrypt$${salt}$${derived}`;
+}
+
+export function verifyPasswordScrypt(password: string, storedHash: string): boolean {
+  if (!password || !storedHash || !storedHash.startsWith('scrypt$')) return false;
+  const parts = storedHash.split('$');
+  if (parts.length !== 3) return false;
+  const [, salt, expectedHex] = parts;
+  if (!salt || !expectedHex) return false;
+  try {
+    const derivedHex = crypto.scryptSync(password, salt, 64).toString('hex');
+    return constantTimeEquals(derivedHex, expectedHex);
+  } catch {
+    return false;
+  }
+}
+
 export function constantTimeEquals(a: string, b: string): boolean {
   const bufA = Buffer.from(a, 'utf8');
   const bufB = Buffer.from(b, 'utf8');
@@ -75,11 +98,15 @@ function decodeBase64Url(input: string): Buffer {
   return Buffer.from(padded, 'base64');
 }
 
-export async function createSessionToken(username: string, ttlMs: number): Promise<{ token: string; expiresAt: number }> {
+export async function createSessionToken(
+  username: string,
+  ttlMs: number,
+  role: AppRole = 'klinik'
+): Promise<{ token: string; expiresAt: number }> {
   const secret = await getSessionSecret();
   const iat = Date.now();
   const exp = iat + ttlMs;
-  const payload: AuthSessionPayload = { sub: username, iat, exp };
+  const payload: AuthSessionPayload = { sub: username, role, iat, exp };
   const payloadB64 = encodeBase64Url(JSON.stringify(payload));
   const sigB64 = encodeBase64Url(
     crypto.createHmac('sha256', secret).update(payloadB64).digest()
@@ -104,14 +131,20 @@ export async function verifySessionToken(token: string): Promise<AuthSessionPayl
     );
     if (!constantTimeEquals(sigB64, expectedSig)) return null;
 
-    const decoded = JSON.parse(decodeBase64Url(payloadB64).toString('utf8')) as AuthSessionPayload;
+    const decoded = JSON.parse(decodeBase64Url(payloadB64).toString('utf8')) as Partial<AuthSessionPayload>;
     if (!decoded || typeof decoded.sub !== 'string' || typeof decoded.exp !== 'number') {
       return null;
     }
     if (Date.now() > decoded.exp) {
       return null;
     }
-    return decoded;
+    const role: AppRole = decoded.role === 'kamtib' ? 'kamtib' : 'klinik';
+    return {
+      sub: decoded.sub,
+      role,
+      iat: typeof decoded.iat === 'number' ? decoded.iat : 0,
+      exp: decoded.exp,
+    };
   } catch {
     return null;
   }
@@ -146,5 +179,21 @@ export const requireAuth = async (
 
   req.user = payload;
   next();
+};
+
+export const requireRole = (...allowedRoles: AppRole[]) => {
+  return (req: AuthRequest, res: Response, next: NextFunction) => {
+    if (!req.user) {
+      return res.status(401).json({
+        error: 'Sesi belum terautentikasi. Silakan login terlebih dahulu.',
+      });
+    }
+    if (!allowedRoles.includes(req.user.role)) {
+      return res.status(403).json({
+        error: 'Akun Anda tidak memiliki hak akses ke layanan ini.',
+      });
+    }
+    next();
+  };
 };
 

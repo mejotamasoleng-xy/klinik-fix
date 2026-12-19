@@ -31,8 +31,16 @@ import {
   UserCheck,
   Grid3X3,
   ArrowUpDown,
+  Printer,
+  Download,
+  FileSpreadsheet,
 } from 'lucide-react';
 import {
+  compareVisitsAsc,
+  compareVisitsDesc,
+  formatBracketedVisitHeader,
+  formatJamWitaOrDash,
+  formatVisitDateTimeLabel,
   parseDate,
   parseDateMs,
   store,
@@ -40,11 +48,38 @@ import {
   useStoreSync,
   getWitaDateParts,
   getWitaTodayDate,
+  getWitaPresetRange,
+  detectActiveWitaPreset,
   formatSetaraKotak,
   getEkspirasiStatus,
+  formatLongDateWita,
+  parseIsoDateBounds,
 } from '../lib/storage';
+import {
+  convertResepQtyToBaseStock,
+  formatDecimalId,
+  formatVialDanMl,
+} from '../lib/pharmacyVialUtils';
 import { copyToClipboard } from '../lib/feedback';
+import {
+  matchesPreparedTextQuery,
+  normalizeSearchText,
+  prepareSearchQuery,
+  searchWbpList,
+} from '../lib/patientSearch';
+import { exportReportToPdf, printIsolatedReport, CleanReportOptions } from '../lib/pdfReport';
+import { exportReportToWord } from '../lib/wordReport';
+import {
+  UNIQUE_PATIENT_CENTER_COLS,
+  UNIQUE_PATIENT_COLUMN_WIDTHS_MM,
+  UNIQUE_PATIENT_NOWRAP_COLS,
+  UNIQUE_PATIENT_REPORT_HEADERS,
+  buildUniquePatientExcelSheetRows,
+  buildUniquePatientReportRows,
+} from '../lib/uniquePatientReport';
 import { WbpItem, CalculatedKunjungan, PenyakitItem, ResepObatItem } from '../types';
+import PageHeader from './ui/PageHeader';
+import KpiStrip from './ui/KpiStrip';
 
 interface DashboardProps {
   onNavigateToTab: (tab: any) => void;
@@ -55,6 +90,7 @@ interface DrillDownState {
   isOpen: boolean;
   title: string;
   subtitle: string;
+  periodeLabel?: string;
   badgeLabel?: string;
   badgeColor?: string;
   visits: CalculatedKunjungan[];
@@ -109,7 +145,7 @@ function simplifyCategoryName(rawCategory: string): string {
 }
 
 export default function Dashboard({ onNavigateToTab, onSelectWbp }: DashboardProps) {
-  useStoreSync();
+  const storeVersion = useStoreSync();
 
   const witaNow = getWitaDateParts();
   const currentYearNow = witaNow.year;
@@ -133,8 +169,9 @@ export default function Dashboard({ onNavigateToTab, onSelectWbp }: DashboardPro
     subtitle: '',
     visits: [],
   });
+  const [drillViewMode, setDrillViewMode] = useState<'pasienUnik' | 'kunjungan'>('kunjungan');
   const [drillSearch, setDrillSearch] = useState<string>('');
-  const [drillSort, setDrillSort] = useState<'terbaru' | 'terlama' | 'nama'>('terbaru');
+  const [drillSort, setDrillSort] = useState<'terbaru' | 'terlama' | 'nama' | 'terbanyak'>('terbaru');
   const [drillStatusFilter, setDrillStatusFilter] = useState<'semua' | 'menular' | 'perhatian'>('semua');
   const [copiedSuccess, setCopiedSuccess] = useState<boolean>(false);
 
@@ -169,12 +206,52 @@ export default function Dashboard({ onNavigateToTab, onSelectWbp }: DashboardPro
     return `${formattedStart} – ${formattedEnd}`;
   }, [filterMode, monthName, selectedYear, customStartDate, customEndDate]);
 
-  const allVisits = store.getCalculatedKunjungan(false);
+  const coveredYears = useMemo(() => {
+    const years = new Set<number>([currentYearNow]);
+    if (filterMode === 'hariIni') {
+      const yesterday = getWitaTodayDate();
+      yesterday.setDate(yesterday.getDate() - 1);
+      years.add(yesterday.getFullYear());
+    } else if (filterMode === 'bulan') {
+      years.add(selectedYear);
+      years.add(selectedMonth === 1 ? selectedYear - 1 : selectedYear);
+    } else if (filterMode === 'tahun') {
+      years.add(selectedYear);
+      years.add(selectedYear - 1);
+    } else if (filterMode === 'custom') {
+      const sy = parseInt((customStartDate || '').split('-')[0], 10);
+      const ey = parseInt((customEndDate || '').split('-')[0], 10);
+      if (!Number.isNaN(sy) && !Number.isNaN(ey)) {
+        const minY = Math.min(sy, ey);
+        const maxY = Math.max(sy, ey);
+        for (let y = minY; y <= maxY && years.size <= 15; y++) {
+          years.add(y);
+        }
+      }
+    }
+    return Array.from(years);
+  }, [filterMode, selectedYear, selectedMonth, customStartDate, customEndDate, currentYearNow]);
+
+  useEffect(() => {
+    const missingYears = coveredYears.filter(
+      (y) => store.hasArchivedDataForYear(y) && !store.isArchiveYearLoaded(y)
+    );
+    if (missingYears.length === 0) return;
+    void Promise.all(missingYears.map((y) => store.ensureArchiveYearLoaded(y)));
+  }, [coveredYears, storeVersion]);
+
+  const allVisits = useMemo(
+    () => store.getCalculatedKunjunganForYears(coveredYears, false),
+    [coveredYears, storeVersion]
+  );
   const wbpList = store.getWbpList();
   const pengaturan = store.getPengaturan();
   const penyakitMaster = store.getPenyakit();
   const masterObatList = store.getMasterObatList(false);
-  const allResepList = store.getResepObatList();
+  const allResepList = useMemo(
+    () => store.getResepObatListForYears(coveredYears),
+    [coveredYears, storeVersion]
+  );
 
   const wbpLookups = useMemo(() => {
     const byId = new Map<string, WbpItem>();
@@ -247,13 +324,7 @@ export default function Dashboard({ onNavigateToTab, onSelectWbp }: DashboardPro
   }, [allVisits, currentYearNow, selectedYear]);
 
   const activeVisits = useMemo(() => {
-    const parseIsoLocal = (iso: string) => {
-      const parts = iso.split('-').map(Number);
-      if (parts.length === 3 && parts[0] && parts[1] && parts[2]) {
-        return new Date(parts[0], parts[1] - 1, parts[2]);
-      }
-      return new Date(iso);
-    };
+    const customBounds = filterMode === 'custom' ? parseIsoDateBounds(customStartDate, customEndDate) : null;
 
     const todayWita = getWitaDateParts();
     const tYear = todayWita.year;
@@ -274,12 +345,11 @@ export default function Dashboard({ onNavigateToTab, onSelectWbp }: DashboardPro
         return d.getFullYear() === selectedYear;
       }
       if (filterMode === 'custom') {
-        if (!customStartDate || !customEndDate) return true;
-        const start = parseIsoLocal(customStartDate);
-        start.setHours(0, 0, 0, 0);
-        const end = parseIsoLocal(customEndDate);
-        end.setHours(23, 59, 59, 999);
-        return d >= start && d <= end;
+        if (!customStartDate || !customEndDate || !customBounds) return true;
+        const ms = d.getTime();
+        if (customBounds.startMs !== null && ms < customBounds.startMs) return false;
+        if (customBounds.endMs !== null && ms > customBounds.endMs) return false;
+        return true;
       }
       return true;
     });
@@ -579,8 +649,10 @@ export default function Dashboard({ onNavigateToTab, onSelectWbp }: DashboardPro
         obatId: string;
         nama: string;
         satuan: string;
+        stockUnit: string;
         isiPerKotak: number;
         isiPerStrip: number;
+        isiPerVialMl: number;
         totalQty: number;
         resepCount: number;
       }
@@ -596,21 +668,26 @@ export default function Dashboard({ onNavigateToTab, onSelectWbp }: DashboardPro
 
       const obat = obatMap.get(r.obat_id);
       const nama = r.obat_nama || (obat ? `${obat.nama} ${obat.kekuatan}`.trim() : 'Obat');
-      const satuan = r.satuan_terkecil || obat?.satuan_terkecil || 'pcs';
+      const satuan = r.satuan_pemberian || r.satuan_terkecil || obat?.satuan_terkecil || 'pcs';
+      const stockUnit = obat?.satuan_terkecil || r.satuan_terkecil || satuan;
       const isiPerKotak = r.isi_per_kotak || obat?.isi_per_kotak || 1;
       const isiPerStrip = r.isi_per_strip ?? obat?.isi_per_strip ?? 0;
+      const isiPerVialMl = r.isi_per_vial_ml ?? obat?.isi_per_vial_ml ?? 0;
+      const groupKey = `${r.obat_id}___${satuan}`;
 
-      const existing = totals.get(r.obat_id);
+      const existing = totals.get(groupKey);
       if (existing) {
         existing.totalQty += qty;
         existing.resepCount += 1;
       } else {
-        totals.set(r.obat_id, {
+        totals.set(groupKey, {
           obatId: r.obat_id,
           nama,
           satuan,
+          stockUnit,
           isiPerKotak,
           isiPerStrip,
+          isiPerVialMl,
           totalQty: qty,
           resepCount: 1,
         });
@@ -624,7 +701,30 @@ export default function Dashboard({ onNavigateToTab, onSelectWbp }: DashboardPro
       items: list.slice(0, 6).map((item) => ({
         ...item,
         widthPct: Math.max(8, Math.round((item.totalQty / maxQty) * 100)),
-        setaraText: formatSetaraKotak(item.totalQty, item.isiPerKotak, item.satuan, item.isiPerStrip),
+        setaraText:
+          item.satuan === 'tetes' || item.satuan === 'oles'
+            ? 'Pemakaian Klinik'
+            : item.satuan.toLowerCase() === 'ml' &&
+                item.isiPerVialMl > 0 &&
+                item.stockUnit.toLowerCase() !== 'ml'
+              ? formatVialDanMl(
+                  convertResepQtyToBaseStock({
+                    jumlahDiberikan: item.totalQty,
+                    satuanPemberian: item.satuan,
+                    potongStok: true,
+                    isiPerVialMl: item.isiPerVialMl,
+                    satuanTerkecil: item.stockUnit,
+                  }),
+                  item.isiPerVialMl,
+                  item.stockUnit
+                )
+              : formatSetaraKotak(
+                  item.totalQty,
+                  item.isiPerKotak,
+                  item.satuan,
+                  item.isiPerStrip,
+                  item.isiPerVialMl
+                ),
       })),
       totalJenisObat: list.length,
       totalResepItems,
@@ -899,15 +999,19 @@ export default function Dashboard({ onNavigateToTab, onSelectWbp }: DashboardPro
     subtitle: string,
     visits: CalculatedKunjungan[],
     badgeLabel?: string,
-    badgeColor?: string
+    badgeColor?: string,
+    options?: { defaultViewMode?: 'pasienUnik' | 'kunjungan'; periodeText?: string }
   ) => {
+    const viewMode = options?.defaultViewMode || 'kunjungan';
+    setDrillViewMode(viewMode);
     setDrillSearch('');
-    setDrillSort('terbaru');
+    setDrillSort(viewMode === 'pasienUnik' ? 'terbanyak' : 'terbaru');
     setDrillStatusFilter('semua');
     setDrillDown({
       isOpen: true,
       title,
       subtitle,
+      periodeLabel: options?.periodeText || periodeLabel,
       badgeLabel,
       badgeColor,
       visits,
@@ -922,6 +1026,7 @@ export default function Dashboard({ onNavigateToTab, onSelectWbp }: DashboardPro
     badgeLabel?: string,
     badgeColor?: string
   ) => {
+    setDrillViewMode('kunjungan');
     setDrillSearch('');
     setDrillSort('nama');
     setDrillStatusFilter('semua');
@@ -929,6 +1034,7 @@ export default function Dashboard({ onNavigateToTab, onSelectWbp }: DashboardPro
       isOpen: true,
       title,
       subtitle,
+      periodeLabel,
       badgeLabel,
       badgeColor,
       visits: [],
@@ -938,33 +1044,74 @@ export default function Dashboard({ onNavigateToTab, onSelectWbp }: DashboardPro
   };
 
   const setQuickRange = (preset: '7hari' | '30hari' | 'bulanIni' | 'tahunIni') => {
-    const today = getWitaTodayDate();
-    const pad = (n: number) => String(n).padStart(2, '0');
-    const toIso = (d: Date) => `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
-
+    const mapped =
+      preset === '7hari'
+        ? 'last_7_days'
+        : preset === '30hari'
+          ? 'last_30_days'
+          : preset === 'bulanIni'
+            ? 'this_month'
+            : 'this_year';
+    const range = getWitaPresetRange(mapped);
     setFilterMode('custom');
-    if (preset === '7hari') {
-      const past = getWitaTodayDate();
-      past.setDate(today.getDate() - 7);
-      setCustomStartDate(toIso(past));
-      setCustomEndDate(toIso(today));
-    } else if (preset === '30hari') {
-      const past = getWitaTodayDate();
-      past.setDate(today.getDate() - 30);
-      setCustomStartDate(toIso(past));
-      setCustomEndDate(toIso(today));
-    } else if (preset === 'bulanIni') {
-      const start = new Date(selectedYear, selectedMonth - 1, 1);
-      const end = new Date(selectedYear, selectedMonth, 0);
-      setCustomStartDate(toIso(start));
-      setCustomEndDate(toIso(end));
-    } else if (preset === 'tahunIni') {
-      const start = new Date(selectedYear, 0, 1);
-      const end = new Date(selectedYear, 11, 31);
-      setCustomStartDate(toIso(start));
-      setCustomEndDate(toIso(end));
-    }
+    setCustomStartDate(range.start);
+    setCustomEndDate(range.end);
   };
+
+  const activeQuickRangePreset = useMemo(
+    () =>
+      detectActiveWitaPreset(customStartDate, customEndDate, [
+        'last_7_days',
+        'last_30_days',
+        'this_month',
+        'this_year',
+      ]),
+    [customStartDate, customEndDate]
+  );
+
+  const drillVisitSearchTextMap = useMemo(() => {
+    const map = new Map<string, string>();
+    for (let i = 0; i < drillDown.visits.length; i++) {
+      const v = drillDown.visits[i];
+      const resolvedWbp = resolveWbpForVisit(v);
+      const resepItems = resepByKunjunganMap.get(v.id) || [];
+      const resepText = resepItems.map((r) => r.obat_nama || r.nama_obat || '').join(' ');
+      map.set(
+        v.id,
+        normalizeSearchText(
+          [
+            resolvedWbp?.nama,
+            v.nama,
+            resolvedWbp?.nik,
+            v.nik,
+            resolvedWbp?.no_reg_instansi,
+            v.wbp?.no_reg_instansi,
+            resolvedWbp?.tanggal_lahir,
+            resolvedWbp?.alamat,
+            v.wbp?.alamat,
+            resolvedWbp?.blok,
+            v.wbp?.blok,
+            v.kamar,
+            v.penyakit1,
+            v.penyakit2,
+            v.penyakit3,
+            v.keluhan1,
+            v.keluhan2,
+            v.keluhan3,
+            v.icd10_1,
+            v.icd10_2,
+            v.icd10_3,
+            v.terapi,
+            v.jam_kunjungan,
+            resepText,
+          ]
+            .filter(Boolean)
+            .join(' ')
+        )
+      );
+    }
+    return map;
+  }, [drillDown.visits, resepByKunjunganMap, wbpLookups]);
 
   const filteredVisits = useMemo(() => {
     let list = drillDown.visits;
@@ -977,56 +1124,42 @@ export default function Dashboard({ onNavigateToTab, onSelectWbp }: DashboardPro
       list = list.filter((v) => v.is_frequent || v.is_duplicate);
     }
 
-    if (drillSearch.trim()) {
-      const q = drillSearch.toLowerCase();
-      list = list.filter((v) => {
-        const resepItems = resepByKunjunganMap.get(v.id) || [];
-        const resepText = resepItems.map((r) => r.obat_nama || r.nama_obat || '').join(' ').toLowerCase();
-        return (
-          v.nama.toLowerCase().includes(q) ||
-          (v.wbp?.no_reg_instansi || '').toLowerCase().includes(q) ||
-          (v.wbp?.blok || '').toLowerCase().includes(q) ||
-          (v.kamar || '').toLowerCase().includes(q) ||
-          (v.penyakit1 || '').toLowerCase().includes(q) ||
-          (v.penyakit2 || '').toLowerCase().includes(q) ||
-          (v.penyakit3 || '').toLowerCase().includes(q) ||
-          (v.keluhan1 || '').toLowerCase().includes(q) ||
-          (v.icd10_1 || '').toLowerCase().includes(q) ||
-          (v.terapi || '').toLowerCase().includes(q) ||
-          resepText.includes(q)
-        );
-      });
+    const pq = prepareSearchQuery(drillSearch);
+    if (pq.norm) {
+      list = list.filter((v) =>
+        matchesPreparedTextQuery(drillVisitSearchTextMap.get(v.id) || '', pq)
+      );
     }
 
     const sorted = [...list];
     if (drillSort === 'nama') {
       sorted.sort((a, b) => a.nama.localeCompare(b.nama, 'id'));
     } else if (drillSort === 'terlama') {
-      sorted.sort((a, b) => (parseDateMs(a.tanggal) || 0) - (parseDateMs(b.tanggal) || 0));
+      sorted.sort(compareVisitsAsc);
     } else {
-      sorted.sort((a, b) => (parseDateMs(b.tanggal) || 0) - (parseDateMs(a.tanggal) || 0));
+      sorted.sort(compareVisitsDesc);
     }
     return sorted;
-  }, [drillDown.visits, drillSearch, drillStatusFilter, drillSort, resepByKunjunganMap]);
+  }, [drillDown.visits, drillSearch, drillStatusFilter, drillSort, drillVisitSearchTextMap]);
+
+  const uniquePatientRows = useMemo(
+    () =>
+      buildUniquePatientReportRows({
+        visits: filteredVisits,
+        resepByKunjunganMap,
+        resolveWbpForVisit,
+        getCanonicalPatientKey: (v) => store.getCanonicalPatientKey(v),
+        sortBy: drillSort,
+      }),
+    [filteredVisits, resepByKunjunganMap, wbpLookups, drillSort]
+  );
 
   const filteredWbpList = useMemo(() => {
     if (!drillDown.wbpList) return [];
-    let list = drillDown.wbpList;
     if (drillSearch.trim()) {
-      const q = drillSearch.toLowerCase();
-      list = list.filter((w) => {
-        return (
-          w.nama.toLowerCase().includes(q) ||
-          w.nik.toLowerCase().includes(q) ||
-          w.no_reg_instansi.toLowerCase().includes(q) ||
-          w.blok.toLowerCase().includes(q) ||
-          w.kamar.toLowerCase().includes(q) ||
-          (w.kendala_bpjs || '').toLowerCase().includes(q) ||
-          (w.batch_bpjs || '').toLowerCase().includes(q)
-        );
-      });
+      return searchWbpList(drillDown.wbpList, drillSearch, { includeExtendedFields: true });
     }
-    return [...list].sort((a, b) => a.nama.localeCompare(b.nama, 'id'));
+    return [...drillDown.wbpList].sort((a, b) => a.nama.localeCompare(b.nama, 'id'));
   }, [drillDown.wbpList, drillSearch]);
 
   const drillSummary = useMemo(() => {
@@ -1035,12 +1168,9 @@ export default function Dashboard({ onNavigateToTab, onSelectWbp }: DashboardPro
       const flagged = filteredWbpList.filter((w) => w.perlu_dicek).length;
       return { total: filteredWbpList.length, pending, flagged };
     }
-    const uniqueSet = new Set<string>();
     let menularCount = 0;
     let perhatianCount = 0;
     filteredVisits.forEach((v) => {
-      const pk = store.getCanonicalPatientKey(v);
-      if (pk) uniqueSet.add(pk);
       if (v.jenis1 === 'Menular' || v.jenis2 === 'Menular' || v.jenis3 === 'Menular') {
         menularCount += 1;
       }
@@ -1050,20 +1180,242 @@ export default function Dashboard({ onNavigateToTab, onSelectWbp }: DashboardPro
     });
     return {
       total: filteredVisits.length,
-      uniquePatients: uniqueSet.size,
+      uniquePatients: uniquePatientRows.length,
       menularCount,
       perhatianCount,
     };
-  }, [drillDown.isWbpMode, filteredWbpList, filteredVisits]);
+  }, [drillDown.isWbpMode, filteredWbpList, filteredVisits, uniquePatientRows]);
+
+  const buildDrillDownReportOptions = (): CleanReportOptions => {
+    const periodText = drillDown.periodeLabel || periodeLabel;
+    if (drillDown.isWbpMode) {
+      return {
+        title: drillDown.title.toUpperCase(),
+        subtitle: 'Sumber Data: Direktori Warga Binaan Klinik Pratama Lapas Kelas IIB Dompu',
+        periode: `PERIODE: ${periodText.toUpperCase()}`,
+        orientation: 'landscape',
+        fileName: `DAFTAR_WBP_${periodText.replace(/[^a-zA-Z0-9]+/g, '_')}`,
+        infoGrid: [
+          { label: 'Total Warga Binaan', value: `${filteredWbpList.length} orang` },
+          { label: 'Belum Batch BPJS', value: `${drillSummary.pending || 0} orang` },
+          { label: 'Perlu Cek SIDB', value: `${drillSummary.flagged || 0} orang` },
+        ],
+        tables: [
+          {
+            headers: ['No', 'Nama Lengkap', 'No. Reg / NIK', 'Blok / Kamar', 'Batch & Kendala BPJS', 'Ekspirasi'],
+            rows: filteredWbpList.map((w, idx) => [
+              idx + 1,
+              w.nama,
+              `${w.no_reg_instansi || '-'}\nNIK: ${w.nik || '-'}`,
+              `${w.blok || '-'} / Kmr ${w.kamar || '-'}`,
+              `${w.batch_bpjs || 'Belum masuk batch'}${w.kendala_bpjs ? `\n(${w.kendala_bpjs})` : ''}`,
+              w.tgl_ekspirasi || '-',
+            ]),
+            alignCenterCols: [0, 5],
+            emptyMessage: 'Tidak ada data warga binaan.',
+          },
+        ],
+        signature: {
+          showLeft: true,
+          leftRole: 'Kepala Lembaga Pemasyarakatan Kelas IIB Dompu',
+          rightRole: 'Dokter / Petugas Medis Klinik',
+          rightNip: 'Klinik Pratama Lapas Kelas IIB Dompu',
+        },
+      };
+    }
+
+    if (drillViewMode === 'pasienUnik') {
+      return {
+        title: 'DAFTAR PASIEN UNIK KUNJUNGAN KLINIK RAWAT JALAN',
+        subtitle: `${drillDown.title} · Klinik Pratama Lapas Kelas IIB Dompu`,
+        periode: `PERIODE: ${periodText.toUpperCase()}`,
+        orientation: 'landscape',
+        fileName: `DAFTAR_PASIEN_UNIK_${periodText.replace(/[^a-zA-Z0-9]+/g, '_')}`,
+        infoGrid: [
+          { label: 'Periode Laporan', value: periodText },
+          { label: 'Jumlah Pasien Unik', value: `${uniquePatientRows.length} orang` },
+          { label: 'Total Kunjungan', value: `${filteredVisits.length} kunjungan` },
+        ],
+        tables: [
+          {
+            headers: UNIQUE_PATIENT_REPORT_HEADERS,
+            rows: uniquePatientRows.map((p, idx) => [
+              idx + 1,
+              p.nama,
+              p.nik,
+              p.noReg,
+              p.tanggalLahir,
+              p.alamat,
+              p.clinicalHistoryText,
+            ]),
+            alignCenterCols: UNIQUE_PATIENT_CENTER_COLS,
+            noWrapCols: UNIQUE_PATIENT_NOWRAP_COLS,
+            columnWidths: UNIQUE_PATIENT_COLUMN_WIDTHS_MM,
+            emptyMessage: `Tidak ada pasien unik pada periode ${periodText}.`,
+          },
+        ],
+        notes: [
+          '1. Setiap baris pada tabel ini merupakan 1 (satu) warga binaan unik yang berobat pada periode tersebut.',
+          '2. Kolom Keluhan, Diagnosis & Obat dikelompokkan per tanggal kunjungan secara kronologis (terlama ke terbaru).',
+        ],
+        signature: {
+          showLeft: true,
+          leftRole: 'Kepala Lembaga Pemasyarakatan Kelas IIB Dompu',
+          rightRole: 'Dokter / Petugas Medis Klinik',
+          rightNip: 'Klinik Pratama Lapas Kelas IIB Dompu',
+        },
+      };
+    }
+
+    return {
+      title: `DAFTAR KUNJUNGAN KLINIK RAWAT JALAN`,
+      subtitle: `${drillDown.title} · Klinik Pratama Lapas Kelas IIB Dompu`,
+      periode: `PERIODE: ${periodText.toUpperCase()}`,
+      orientation: 'landscape',
+      fileName: `DAFTAR_KUNJUNGAN_${periodText.replace(/[^a-zA-Z0-9]+/g, '_')}`,
+      infoGrid: [
+        { label: 'Periode Laporan', value: periodText },
+        { label: 'Total Kunjungan', value: `${filteredVisits.length} kunjungan` },
+        { label: 'Pasien Unik', value: `${uniquePatientRows.length} orang` },
+      ],
+      tables: [
+        {
+          headers: ['No', 'Tanggal', 'Jam', 'Nama Pasien', 'Blok / Kamar', 'Keluhan & Diagnosa (ICD-10)', 'Resep Obat / Terapi'],
+          rows: filteredVisits.map((v, idx) => {
+            const linkedWbp = resolveWbpForVisit(v);
+            const resepItems = resepByKunjunganMap.get(v.id) || [];
+            const diagText = [
+              { c: v.keluhan1, p: v.penyakit1, icd: v.icd10_1 },
+              { c: v.keluhan2, p: v.penyakit2, icd: v.icd10_2 },
+              { c: v.keluhan3, p: v.penyakit3, icd: v.icd10_3 },
+            ]
+              .filter((d) => (d.c && d.c.trim()) || (d.p && d.p.trim()))
+              .map((d) => `${d.c || '-'} -> ${d.p || '-'}${d.icd && d.icd !== 'CEK REFERENSI' ? ` [${d.icd}]` : ''}`)
+              .join('\n');
+            const obatText =
+              resepItems.length > 0
+                ? resepItems
+                    .map(
+                      (r) =>
+                        `${r.obat_nama || r.nama_obat} (${formatDecimalId(Number(r.jumlah_diberikan), 2)} ${r.satuan_pemberian || r.satuan_terkecil || r.satuan || 'pcs'})`
+                    )
+                    .join(', ')
+                : v.terapi || '-';
+            return [
+              idx + 1,
+              v.tanggal,
+              formatJamWitaOrDash(v.jam_kunjungan),
+              v.nama,
+              `${linkedWbp?.blok || v.wbp?.blok || '-'} / Kmr ${v.kamar || linkedWbp?.kamar || '-'}`,
+              diagText || '-',
+              obatText,
+            ];
+          }),
+          alignCenterCols: [0, 1, 2],
+          noWrapCols: [0, 1, 2],
+          columnWidths: { 0: 11, 1: 23, 2: 22, 3: 42, 4: 34, 5: 72, 6: 65 },
+          emptyMessage: `Tidak ada data kunjungan pada periode ${periodText}.`,
+        },
+      ],
+      signature: {
+        showLeft: true,
+        leftRole: 'Kepala Lembaga Pemasyarakatan Kelas IIB Dompu',
+        rightRole: 'Dokter / Petugas Medis Klinik',
+        rightNip: 'Klinik Pratama Lapas Kelas IIB Dompu',
+      },
+    };
+  };
+
+  const handlePrintDrilldown = () => {
+    printIsolatedReport(buildDrillDownReportOptions());
+  };
+
+  const handleDownloadDrilldownPdf = () => {
+    void exportReportToPdf(buildDrillDownReportOptions());
+  };
+
+  const handleDownloadDrilldownWord = () => {
+    void exportReportToWord(buildDrillDownReportOptions());
+  };
+
+  const handleDownloadDrilldownExcel = async () => {
+    const XLSX = await import('xlsx');
+    const periodText = drillDown.periodeLabel || periodeLabel;
+    const wb = XLSX.utils.book_new();
+
+    if (!drillDown.isWbpMode && drillViewMode === 'pasienUnik') {
+      const { aoa, colWidths } = buildUniquePatientExcelSheetRows({
+        periodeLabel: periodText,
+        subtitle: drillDown.title,
+        rows: uniquePatientRows,
+      });
+      const ws = XLSX.utils.aoa_to_sheet(aoa);
+      ws['!cols'] = colWidths;
+      XLSX.utils.book_append_sheet(wb, ws, 'Pasien Unik');
+      const safeName = `DAFTAR_PASIEN_UNIK_${periodText.replace(/[^a-zA-Z0-9]+/g, '_')}`.replace(
+        /^_+|_+$/g,
+        ''
+      );
+      XLSX.writeFile(wb, `${safeName}.xlsx`);
+      return;
+    }
+
+    const reportOpts = buildDrillDownReportOptions();
+    const tbl = reportOpts.tables[0];
+    const aoa: (string | number)[][] = [
+      [reportOpts.title],
+      [reportOpts.subtitle || 'Klinik Pratama Lapas Kelas IIB Dompu'],
+      [reportOpts.periode || `PERIODE: ${periodText.toUpperCase()}`],
+      [],
+      tbl.headers,
+      ...tbl.rows,
+      [],
+      ['', '', '', `Dompu, ${formatLongDateWita()}`],
+      ['', '', '', 'Dokter / Petugas Medis Klinik'],
+    ];
+    const ws = XLSX.utils.aoa_to_sheet(aoa);
+    ws['!cols'] = tbl.headers.map((h, idx) => ({
+      wch: idx === 0 ? 7 : h.toLowerCase().includes('keluhan') || h.toLowerCase().includes('obat') ? 45 : 22,
+    }));
+    XLSX.utils.book_append_sheet(wb, ws, drillDown.isWbpMode ? 'Daftar WBP' : 'Daftar Kunjungan');
+    const safeName = (reportOpts.fileName || 'LAPORAN_KLINIK').replace(/^_+|_+$/g, '');
+    XLSX.writeFile(wb, `${safeName}.xlsx`);
+  };
 
   const handleCopyDrilldownText = async () => {
-    let text = `${drillDown.title}\n${drillDown.subtitle}\n`;
-    text += `=================================================\n`;
-    if (drillDown.isWbpMode && drillDown.wbpList) {
+    let text = '';
+    if (!drillDown.isWbpMode && drillViewMode === 'pasienUnik') {
+      const escapeTsvCell = (val: unknown) => {
+        const s = String(val ?? '');
+        if (s.includes('\n') || s.includes('\t') || s.includes('"')) {
+          return `"${s.replace(/"/g, '""')}"`;
+        }
+        return s;
+      };
+      const lines = [UNIQUE_PATIENT_REPORT_HEADERS.join('\t')];
+      uniquePatientRows.forEach((p, idx) => {
+        lines.push(
+          [
+            idx + 1,
+            p.nama,
+            p.nik,
+            p.noReg,
+            p.tanggalLahir,
+            p.alamat,
+            p.clinicalHistoryText,
+          ]
+            .map(escapeTsvCell)
+            .join('\t')
+        );
+      });
+      text = lines.join('\r\n');
+    } else if (drillDown.isWbpMode && drillDown.wbpList) {
+      text = `${drillDown.title}\n${drillDown.subtitle}\n=================================================\n`;
       filteredWbpList.forEach((w, idx) => {
         text += `${idx + 1}. ${w.nama} (Reg: ${w.no_reg_instansi || '-'}) | NIK: ${w.nik || '-'} | Blok: ${w.blok} Kamar ${w.kamar} | BPJS: ${w.batch_bpjs || '-'}${w.kendala_bpjs ? ` | Kendala: ${w.kendala_bpjs}` : ''}\n`;
       });
     } else {
+      text = `${drillDown.title}\n${drillDown.subtitle}\n=================================================\n`;
       filteredVisits.forEach((v, idx) => {
         const resepItems = resepByKunjunganMap.get(v.id) || [];
         const obatText =
@@ -1071,11 +1423,11 @@ export default function Dashboard({ onNavigateToTab, onSelectWbp }: DashboardPro
             ? resepItems
                 .map(
                   (r) =>
-                    `${r.obat_nama || r.nama_obat} (${r.jumlah_diberikan} ${r.satuan_terkecil || r.satuan || 'satuan'})`
+                    `${r.obat_nama || r.nama_obat} (${formatDecimalId(Number(r.jumlah_diberikan), 2)} ${r.satuan_pemberian || r.satuan_terkecil || r.satuan || 'satuan'})`
                 )
                 .join(', ')
             : v.terapi || '-';
-        text += `${idx + 1}. [${v.tanggal}] ${v.nama} (${v.wbp?.blok || '-'} Kamar ${v.kamar || '-'}) | Keluhan: ${v.keluhan1} | Diagnosa: ${v.penyakit1} | Obat: ${obatText}\n`;
+        text += `${idx + 1}. ${formatBracketedVisitHeader(v.tanggal, v.jam_kunjungan)} ${v.nama} (${v.wbp?.blok || '-'} Kamar ${v.kamar || '-'}) | Keluhan: ${v.keluhan1} | Diagnosa: ${v.penyakit1} | Obat: ${obatText}\n`;
       });
     }
 
@@ -1091,25 +1443,14 @@ export default function Dashboard({ onNavigateToTab, onSelectWbp }: DashboardPro
 
   return (
     <div className="space-y-6">
-      {/* ===================================================================== */}
-      {/* HEADER & FILTER PERIODE                                               */}
-      {/* ===================================================================== */}
-      <div className="bg-white dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-800 p-4 sm:p-5 space-y-3.5">
-        <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3">
-          <div>
-            <div className="flex items-center gap-2">
-              <LayoutDashboard className="w-5 h-5 text-teal-700 dark:text-teal-400 shrink-0" />
-              <h2 className="text-base font-bold text-slate-900 dark:text-white tracking-tight">
-                Ringkasan Layanan Klinik
-              </h2>
-            </div>
-            <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">
-              Pantauan kunjungan pasien, sebaran kamar, penyakit terbanyak, dan pengeluaran obat ·{' '}
-              <span className="font-semibold text-teal-700 dark:text-teal-400">{periodeLabel}</span>
-            </p>
-          </div>
-
-          <div className="flex flex-wrap items-center gap-2">
+      {/* Level 1: Page Header & Filter Periode */}
+      <PageHeader
+        eyebrow="Analisis & Laporan"
+        title="Ringkasan Layanan Klinik"
+        meta={<span>Periode: <strong className="font-semibold text-slate-700 dark:text-slate-200">{periodeLabel}</strong></span>}
+        description="Pantauan kunjungan rawat jalan, sebaran kamar hunian, penyakit terbanyak, dan pengeluaran obat."
+        actions={
+          <>
             <div className="inline-flex items-center p-1 bg-slate-100 dark:bg-slate-800 rounded-lg border border-slate-200/80 dark:border-slate-700/80">
               {(
                 [
@@ -1137,364 +1478,299 @@ export default function Dashboard({ onNavigateToTab, onSelectWbp }: DashboardPro
             <button
               type="button"
               onClick={() => onNavigateToTab('input')}
-              className="px-3.5 py-2 text-xs font-semibold rounded-lg bg-teal-700 hover:bg-teal-800 text-white inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 transition-colors"
+              className="px-4 py-2 text-xs font-semibold rounded-lg bg-teal-700 hover:bg-teal-800 text-white inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 transition-colors"
             >
               <Plus className="w-3.5 h-3.5" />
               <span>Catat Kunjungan</span>
             </button>
-          </div>
-        </div>
+          </>
+        }
+        toolbar={
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            {filterMode === 'hariIni' && (
+              <div className="flex flex-wrap items-center gap-2 text-xs text-slate-600 dark:text-slate-300">
+                <Clock className="w-3.5 h-3.5 text-teal-600 dark:text-teal-400 shrink-0" />
+                <span className="font-semibold text-slate-900 dark:text-white">{periodeLabel}</span>
+                <span className="text-slate-400" aria-hidden="true">·</span>
+                <span className="tabular-nums">
+                  {totalKunjungan} kunjungan dari {pasienUnik} warga binaan
+                </span>
+              </div>
+            )}
 
-        {/* Sub-kontrol periode aktif */}
-        <div className="pt-3 border-t border-slate-100 dark:border-slate-800 flex flex-wrap items-center justify-between gap-3">
-          {filterMode === 'hariIni' && (
-            <div className="flex flex-wrap items-center gap-2 text-xs text-slate-600 dark:text-slate-300">
-              <Clock className="w-3.5 h-3.5 text-teal-600 dark:text-teal-400 shrink-0" />
-              <span className="font-semibold text-slate-900 dark:text-white">{periodeLabel}</span>
-              <span className="text-slate-400">·</span>
-              <span className="tabular-nums">
-                {totalKunjungan} kunjungan dari {pasienUnik} warga binaan
-              </span>
-            </div>
-          )}
+            {filterMode === 'bulan' && (
+              <div className="flex flex-wrap items-center gap-2">
+                <span className="text-xs font-medium text-slate-500 dark:text-slate-400">Bulan &amp; Tahun:</span>
+                <div className="inline-flex items-center bg-slate-50 dark:bg-slate-800 rounded-lg p-0.5 border border-slate-200 dark:border-slate-700">
+                  <button
+                    type="button"
+                    aria-label="Bulan sebelumnya"
+                    onClick={() => {
+                      if (selectedMonth === 1) {
+                        setSelectedMonth(12);
+                        setSelectedYear((y) => y - 1);
+                      } else {
+                        setSelectedMonth((m) => m - 1);
+                      }
+                    }}
+                    className="p-1.5 hover:bg-white dark:hover:bg-slate-700 rounded text-slate-600 dark:text-slate-300"
+                  >
+                    <ChevronLeft className="w-3.5 h-3.5" />
+                  </button>
+                  <select
+                    aria-label="Pilih bulan"
+                    value={selectedMonth}
+                    onChange={(e) => setSelectedMonth(Number(e.target.value))}
+                    className="px-2 py-1 text-xs font-semibold bg-transparent text-slate-900 dark:text-white focus:outline-none"
+                  >
+                    {MONTHS.map((m, idx) => (
+                      <option key={m} value={idx + 1} className="dark:bg-slate-900">
+                        {m}
+                      </option>
+                    ))}
+                  </select>
+                  <button
+                    type="button"
+                    aria-label="Bulan berikutnya"
+                    onClick={() => {
+                      if (selectedMonth === 12) {
+                        setSelectedMonth(1);
+                        setSelectedYear((y) => y + 1);
+                      } else {
+                        setSelectedMonth((m) => m + 1);
+                      }
+                    }}
+                    className="p-1.5 hover:bg-white dark:hover:bg-slate-700 rounded text-slate-600 dark:text-slate-300"
+                  >
+                    <ChevronRight className="w-3.5 h-3.5" />
+                  </button>
+                </div>
 
-          {filterMode === 'bulan' && (
-            <div className="flex flex-wrap items-center gap-2">
-              <span className="text-xs font-medium text-slate-500 dark:text-slate-400">Bulan &amp; Tahun:</span>
-              <div className="inline-flex items-center bg-slate-50 dark:bg-slate-800 rounded-lg p-0.5 border border-slate-200 dark:border-slate-700">
-                <button
-                  type="button"
-                  aria-label="Bulan sebelumnya"
-                  onClick={() => {
-                    if (selectedMonth === 1) {
-                      setSelectedMonth(12);
-                      setSelectedYear((y) => y - 1);
-                    } else {
-                      setSelectedMonth((m) => m - 1);
-                    }
-                  }}
-                  className="p-1.5 hover:bg-white dark:hover:bg-slate-700 rounded text-slate-600 dark:text-slate-300"
-                >
-                  <ChevronLeft className="w-3.5 h-3.5" />
-                </button>
                 <select
-                  aria-label="Pilih bulan"
-                  value={selectedMonth}
-                  onChange={(e) => setSelectedMonth(Number(e.target.value))}
-                  className="px-2 py-1 text-xs font-semibold bg-transparent text-slate-900 dark:text-white focus:outline-none"
+                  aria-label="Pilih tahun"
+                  value={selectedYear}
+                  onChange={(e) => setSelectedYear(Number(e.target.value))}
+                  className="px-3 py-1.5 text-xs font-semibold tabular-nums bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-lg text-slate-900 dark:text-white focus:outline-none"
                 >
-                  {MONTHS.map((m, idx) => (
-                    <option key={m} value={idx + 1} className="dark:bg-slate-900">
-                      {m}
+                  {yearOptions.map((y) => (
+                    <option key={y} value={y}>
+                      {y}
                     </option>
                   ))}
                 </select>
-                <button
-                  type="button"
-                  aria-label="Bulan berikutnya"
-                  onClick={() => {
-                    if (selectedMonth === 12) {
-                      setSelectedMonth(1);
-                      setSelectedYear((y) => y + 1);
-                    } else {
-                      setSelectedMonth((m) => m + 1);
-                    }
-                  }}
-                  className="p-1.5 hover:bg-white dark:hover:bg-slate-700 rounded text-slate-600 dark:text-slate-300"
+              </div>
+            )}
+
+            {filterMode === 'tahun' && (
+              <div className="flex flex-wrap items-center gap-2">
+                <span className="text-xs font-medium text-slate-500 dark:text-slate-400">Tahun Laporan:</span>
+                <select
+                  aria-label="Pilih tahun"
+                  value={selectedYear}
+                  onChange={(e) => setSelectedYear(Number(e.target.value))}
+                  className="px-3 py-1.5 text-xs font-semibold tabular-nums bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-lg text-slate-900 dark:text-white focus:outline-none"
                 >
-                  <ChevronRight className="w-3.5 h-3.5" />
-                </button>
-              </div>
-
-              <select
-                aria-label="Pilih tahun"
-                value={selectedYear}
-                onChange={(e) => setSelectedYear(Number(e.target.value))}
-                className="px-3 py-1.5 text-xs font-semibold tabular-nums bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-lg text-slate-900 dark:text-white focus:outline-none"
-              >
-                {yearOptions.map((y) => (
-                  <option key={y} value={y}>
-                    {y}
-                  </option>
-                ))}
-              </select>
-            </div>
-          )}
-
-          {filterMode === 'tahun' && (
-            <div className="flex flex-wrap items-center gap-2">
-              <span className="text-xs font-medium text-slate-500 dark:text-slate-400">Tahun Laporan:</span>
-              <select
-                aria-label="Pilih tahun"
-                value={selectedYear}
-                onChange={(e) => setSelectedYear(Number(e.target.value))}
-                className="px-3 py-1.5 text-xs font-semibold tabular-nums bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-lg text-slate-900 dark:text-white focus:outline-none"
-              >
-                {yearOptions.map((y) => (
-                  <option key={y} value={y}>
-                    Tahun {y}
-                  </option>
-                ))}
-              </select>
-              <span className="text-xs text-slate-500 dark:text-slate-400">
-                Gabungan data Januari – Desember {selectedYear}
-              </span>
-            </div>
-          )}
-
-          {filterMode === 'custom' && (
-            <div className="flex flex-wrap items-center gap-2.5 w-full">
-              <div className="flex items-center gap-1.5 text-xs">
-                <span className="text-slate-500 dark:text-slate-400">Dari:</span>
-                <input
-                  type="date"
-                  value={customStartDate}
-                  onChange={(e) => setCustomStartDate(e.target.value)}
-                  className="px-2.5 py-1 text-xs rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-slate-900 dark:text-white font-mono tabular-nums focus:outline-none"
-                />
-              </div>
-
-              <div className="flex items-center gap-1.5 text-xs">
-                <span className="text-slate-500 dark:text-slate-400">Sampai:</span>
-                <input
-                  type="date"
-                  value={customEndDate}
-                  onChange={(e) => setCustomEndDate(e.target.value)}
-                  className="px-2.5 py-1 text-xs rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-slate-900 dark:text-white font-mono tabular-nums focus:outline-none"
-                />
-              </div>
-
-              <div className="flex flex-wrap items-center gap-1.5 sm:ml-auto">
-                {(
-                  [
-                    { id: '7hari', label: '7 Hari' },
-                    { id: '30hari', label: '30 Hari' },
-                    { id: 'bulanIni', label: 'Bulan Ini' },
-                    { id: 'tahunIni', label: 'Tahun Ini' },
-                  ] as const
-                ).map((preset) => (
-                  <button
-                    key={preset.id}
-                    type="button"
-                    onClick={() => setQuickRange(preset.id)}
-                    className="px-2.5 py-1 text-xs font-medium rounded-md bg-slate-100 dark:bg-slate-800 hover:bg-teal-50 dark:hover:bg-teal-950/50 text-slate-700 dark:text-slate-300 hover:text-teal-700 dark:hover:text-teal-300 transition-colors"
-                  >
-                    {preset.label}
-                  </button>
-                ))}
-              </div>
-            </div>
-          )}
-
-          <div className="text-[11px] text-slate-400 dark:text-slate-500 hidden sm:block">
-            Klik angka, grafik, kamar, atau nama penyakit untuk melihat daftar pasien
-          </div>
-        </div>
-      </div>
-
-      {/* ===================================================================== */}
-      {/* 5 RINGKASAN UTAMA KLINIK (UNIFIED STRIP WITH HAIRLINE DIVIDERS)       */}
-      {/* ===================================================================== */}
-      <div className="bg-white dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-800 overflow-hidden">
-        <div className="grid grid-cols-2 lg:grid-cols-5 divide-y lg:divide-y-0 lg:divide-x divide-slate-200 dark:divide-slate-800">
-          {/* 1. Total Kunjungan */}
-          <button
-            type="button"
-            onClick={() =>
-              openDrillDownVisits(
-                `Semua Kunjungan (${periodeLabel})`,
-                `Menampilkan ${totalKunjungan} catatan kunjungan pasien`,
-                activeVisits,
-                'Total Kunjungan',
-                'bg-teal-700 text-white'
-              )
-            }
-            className="p-4 sm:p-5 text-left hover:bg-slate-50 dark:hover:bg-slate-800/40 transition-colors group"
-          >
-            <div className="flex items-center justify-between text-xs font-medium text-slate-500 dark:text-slate-400">
-              <span>Total Kunjungan</span>
-              <Activity className="w-4 h-4 text-teal-600 dark:text-teal-400" />
-            </div>
-            <div className="mt-2 flex items-baseline gap-2">
-              <span className="text-2xl font-bold font-mono tabular-nums text-slate-900 dark:text-white">
-                {totalKunjungan}
-              </span>
-              {prevPeriodLabel && prevComparisonVisits.length > 0 && (
-                <span
-                  className={`text-[11px] font-medium tabular-nums ${
-                    kunjunganDiff > 0
-                      ? 'text-teal-700 dark:text-teal-400'
-                      : kunjunganDiff < 0
-                        ? 'text-slate-500 dark:text-slate-400'
-                        : 'text-slate-400'
-                  }`}
-                >
-                  {kunjunganDiff > 0 ? `+${kunjunganDiff}` : kunjunganDiff} vs {prevPeriodLabel}
+                  {yearOptions.map((y) => (
+                    <option key={y} value={y}>
+                      Tahun {y}
+                    </option>
+                  ))}
+                </select>
+                <span className="text-xs text-slate-500 dark:text-slate-400">
+                  Gabungan Januari – Desember {selectedYear}
                 </span>
-              )}
-            </div>
-            <div className="mt-1.5 text-[11px] text-teal-700 dark:text-teal-400 font-medium group-hover:underline">
-              Lihat daftar kunjungan →
-            </div>
-          </button>
+              </div>
+            )}
 
-          {/* 2. Orang yang Berobat */}
-          <button
-            type="button"
-            onClick={() =>
+            {filterMode === 'custom' && (
+              <div className="flex flex-wrap items-center gap-2.5 w-full">
+                <div className="flex items-center gap-1.5 text-xs">
+                  <span className="text-slate-500 dark:text-slate-400">Dari:</span>
+                  <input
+                    type="date"
+                    value={customStartDate}
+                    onChange={(e) => setCustomStartDate(e.target.value)}
+                    className="px-2.5 py-1 text-xs rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-slate-900 dark:text-white font-mono tabular-nums focus:outline-none"
+                  />
+                </div>
+
+                <div className="flex items-center gap-1.5 text-xs">
+                  <span className="text-slate-500 dark:text-slate-400">Sampai:</span>
+                  <input
+                    type="date"
+                    value={customEndDate}
+                    onChange={(e) => setCustomEndDate(e.target.value)}
+                    className="px-2.5 py-1 text-xs rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-slate-900 dark:text-white font-mono tabular-nums focus:outline-none"
+                  />
+                </div>
+
+                <div className="flex flex-wrap items-center gap-1.5 sm:ml-auto">
+                  {(
+                    [
+                      { id: '7hari', mapped: 'last_7_days', label: '7 Hari' },
+                      { id: '30hari', mapped: 'last_30_days', label: '30 Hari' },
+                      { id: 'bulanIni', mapped: 'this_month', label: 'Bulan Ini' },
+                      { id: 'tahunIni', mapped: 'this_year', label: 'Tahun Ini' },
+                    ] as const
+                  ).map((preset) => {
+                    const isSelected = activeQuickRangePreset === preset.mapped;
+                    return (
+                      <button
+                        key={preset.id}
+                        type="button"
+                        onClick={() => setQuickRange(preset.id)}
+                        className={`px-2.5 py-1 text-xs rounded-md border transition-colors whitespace-nowrap shrink-0 ${
+                          isSelected
+                            ? 'bg-teal-50 dark:bg-teal-950/60 text-teal-800 dark:text-teal-300 font-semibold border-teal-200 dark:border-teal-800'
+                            : 'bg-slate-100 dark:bg-slate-800 hover:bg-teal-50 dark:hover:bg-teal-950/50 text-slate-700 dark:text-slate-300 hover:text-teal-700 dark:hover:text-teal-300 font-medium border-transparent'
+                        }`}
+                      >
+                        {preset.label}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
+
+            <div className="text-[11px] text-slate-400 dark:text-slate-500 hidden sm:block">
+              Klik metrik, grafik, kamar, atau penyakit untuk rincian pasien
+            </div>
+          </div>
+        }
+      />
+
+      {/* Level 2: Unified 5-Metric KPI Strip */}
+      <KpiStrip
+        columns={5}
+        items={[
+          {
+            id: 'total-kunjungan',
+            label: 'Total Kunjungan',
+            value: totalKunjungan,
+            tone: 'teal',
+            icon: <Activity className="w-4 h-4 text-teal-600 dark:text-teal-400" />,
+            hint:
+              prevPeriodLabel && prevComparisonVisits.length > 0
+                ? `${kunjunganDiff > 0 ? `+${kunjunganDiff}` : kunjunganDiff} vs ${prevPeriodLabel}`
+                : `${pasienUnik} pasien unik`,
+            actionLabel: 'Pasien unik & cetak →',
+            onClick: () =>
+              openDrillDownVisits(
+                `Daftar Pasien & Kunjungan (${periodeLabel})`,
+                `Tercatat ${pasienUnik} pasien unik dari total ${totalKunjungan} kunjungan pada periode ini`,
+                activeVisits,
+                `${pasienUnik} Pasien Unik`,
+                'bg-teal-700 text-white',
+                { defaultViewMode: 'pasienUnik', periodeText: periodeLabel }
+              ),
+          },
+          {
+            id: 'orang-berobat',
+            label: 'Pasien Unik Berobat',
+            value: pasienUnik,
+            unit: 'orang',
+            tone: 'indigo',
+            icon: <Users className="w-4 h-4 text-indigo-600 dark:text-indigo-400" />,
+            hint: `Rata-rata ${kunjunganPerPasien}x / pasien`,
+            actionLabel: 'Lihat tabel →',
+            onClick: () =>
               openDrillDownVisits(
                 `Warga Binaan yang Berobat (${periodeLabel})`,
                 `Tercatat ${pasienUnik} orang berbeda dari total ${totalKunjungan} kunjungan`,
                 activeVisits,
                 `${pasienUnik} Orang`,
-                'bg-indigo-600 text-white'
-              )
-            }
-            className="p-4 sm:p-5 text-left hover:bg-slate-50 dark:hover:bg-slate-800/40 transition-colors group"
-          >
-            <div className="flex items-center justify-between text-xs font-medium text-slate-500 dark:text-slate-400">
-              <span>Orang yang Berobat</span>
-              <Users className="w-4 h-4 text-indigo-600 dark:text-indigo-400" />
-            </div>
-            <div className="mt-2 flex items-baseline gap-2">
-              <span className="text-2xl font-bold font-mono tabular-nums text-slate-900 dark:text-white">
-                {pasienUnik}
-              </span>
-              <span className="text-[11px] text-slate-500 dark:text-slate-400 tabular-nums">
-                rata-rata {kunjunganPerPasien}x/orang
-              </span>
-            </div>
-            <div className="mt-1.5 text-[11px] text-indigo-700 dark:text-indigo-400 font-medium group-hover:underline">
-              Lihat daftar pasien →
-            </div>
-          </button>
-
-          {/* 3. Rata-rata Harian */}
-          <div className="p-4 sm:p-5 text-left">
-            <div className="flex items-center justify-between text-xs font-medium text-slate-500 dark:text-slate-400">
-              <span>Rata-rata Harian</span>
-              <Clock className="w-4 h-4 text-slate-400" />
-            </div>
-            <div className="mt-2 flex items-baseline gap-2">
-              <span className="text-2xl font-bold font-mono tabular-nums text-slate-900 dark:text-white">
-                {avgVisitsPerDay}
-              </span>
-              <span className="text-[11px] text-slate-500 dark:text-slate-400">pasien / hari</span>
-            </div>
-            <div className="mt-1.5 text-[11px] text-slate-500 dark:text-slate-400 tabular-nums">
-              {serviceDays} hari layanan tercatat
-            </div>
-          </div>
-
-          {/* 4. Penyakit Menular */}
-          <button
-            type="button"
-            onClick={() =>
-              openDrillDownVisits(
-                `Kasus Penyakit Menular (${periodeLabel})`,
-                `Menampilkan ${contagiousVisits.length} kunjungan dengan keluhan penyakit menular`,
-                contagiousVisits,
-                'Menular',
-                'bg-rose-600 text-white'
-              )
-            }
-            className="p-4 sm:p-5 text-left hover:bg-rose-50/40 dark:hover:bg-rose-950/20 transition-colors group"
-          >
-            <div className="flex items-center justify-between text-xs font-medium text-slate-500 dark:text-slate-400">
-              <span>Kasus Menular</span>
+                'bg-indigo-600 text-white',
+                { defaultViewMode: 'pasienUnik', periodeText: periodeLabel }
+              ),
+          },
+          {
+            id: 'rata-harian',
+            label: 'Rata-rata Harian',
+            value: avgVisitsPerDay,
+            unit: '/ hari',
+            icon: <Clock className="w-4 h-4 text-slate-400" />,
+            hint: `${serviceDays} hari layanan tercatat`,
+          },
+          {
+            id: 'kasus-menular',
+            label: 'Kasus Menular',
+            value: totalKasusMenularCount,
+            tone: totalKasusMenularCount > 0 ? 'rose' : 'default',
+            icon: (
               <Shield
                 className={`w-4 h-4 ${
                   totalKasusMenularCount > 0 ? 'text-rose-600 dark:text-rose-400' : 'text-slate-400'
                 }`}
               />
-            </div>
-            <div className="mt-2 flex items-baseline gap-2">
-              <span
-                className={`text-2xl font-bold font-mono tabular-nums ${
-                  totalKasusMenularCount > 0
-                    ? 'text-rose-600 dark:text-rose-400'
-                    : 'text-slate-900 dark:text-white'
-                }`}
-              >
-                {totalKasusMenularCount}
-              </span>
-              <span className="text-[11px] text-slate-500 dark:text-slate-400 tabular-nums">
-                {pctMenular}% ({contagiousVisits.length} kunjungan)
-              </span>
-            </div>
-            <div className="mt-1.5 text-[11px] font-medium text-rose-600 dark:text-rose-400 group-hover:underline">
-              {totalKasusMenularCount > 0 ? 'Periksa pasien & kamar →' : 'Tidak ada kasus menular'}
-            </div>
-          </button>
-
-          {/* 5. Perlu Perhatian (Sering Berobat / Dobel) */}
-          <button
-            type="button"
-            onClick={() =>
-              openDrillDownVisits(
-                `Pasien Perlu Perhatian (${periodeLabel})`,
-                `Kunjungan dengan catatan sering berobat (>= ${pengaturan.batas_sering_berobat_kali}x/${pengaturan.periode_sering_hari} hari) atau kunjungan ganda di hari sama`,
-                attentionVisits,
-                'Perlu Perhatian',
-                'bg-amber-600 text-white'
-              )
-            }
-            className="col-span-2 lg:col-span-1 p-4 sm:p-5 text-left hover:bg-amber-50/40 dark:hover:bg-amber-950/20 transition-colors group"
-          >
-            <div className="flex items-center justify-between text-xs font-medium text-slate-500 dark:text-slate-400">
-              <span>Perlu Perhatian</span>
+            ),
+            hint: `${pctMenular}% (${contagiousVisits.length} kunjungan)`,
+            actionLabel: totalKasusMenularCount > 0 ? 'Periksa →' : undefined,
+            onClick:
+              totalKasusMenularCount > 0
+                ? () =>
+                    openDrillDownVisits(
+                      `Kasus Penyakit Menular (${periodeLabel})`,
+                      `Menampilkan ${contagiousVisits.length} kunjungan dengan keluhan penyakit menular`,
+                      contagiousVisits,
+                      'Menular',
+                      'bg-rose-600 text-white'
+                    )
+                : undefined,
+          },
+          {
+            id: 'perlu-perhatian',
+            label: 'Perlu Perhatian',
+            value: attentionVisits.length,
+            tone: attentionVisits.length > 0 ? 'amber' : 'default',
+            icon: (
               <AlertTriangle
                 className={`w-4 h-4 ${
                   attentionVisits.length > 0 ? 'text-amber-600 dark:text-amber-400' : 'text-slate-400'
                 }`}
               />
-            </div>
-            <div className="mt-2 flex items-baseline gap-2">
-              <span
-                className={`text-2xl font-bold font-mono tabular-nums ${
-                  attentionVisits.length > 0
-                    ? 'text-amber-700 dark:text-amber-400'
-                    : 'text-slate-900 dark:text-white'
-                }`}
-              >
-                {attentionVisits.length}
-              </span>
-              <span className="text-[11px] text-slate-500 dark:text-slate-400">
-                sering berobat / dobel
-              </span>
-            </div>
-            <div className="mt-1.5 text-[11px] font-medium text-amber-700 dark:text-amber-400 group-hover:underline">
-              {attentionVisits.length > 0 ? 'Lihat daftar pasien →' : 'Semua kunjungan normal'}
-            </div>
-          </button>
-        </div>
-      </div>
+            ),
+            hint: 'Sering berobat / dobel',
+            actionLabel: attentionVisits.length > 0 ? 'Periksa →' : undefined,
+            onClick:
+              attentionVisits.length > 0
+                ? () =>
+                    openDrillDownVisits(
+                      `Pasien Perlu Perhatian (${periodeLabel})`,
+                      `Kunjungan dengan catatan sering berobat (>= ${pengaturan.batas_sering_berobat_kali}x/${pengaturan.periode_sering_hari} hari) atau kunjungan ganda di hari sama`,
+                      attentionVisits,
+                      'Perlu Perhatian',
+                      'bg-amber-600 text-white'
+                    )
+                : undefined,
+          },
+        ]}
+      />
 
-      {/* ===================================================================== */}
-      {/* TREN KUNJUNGAN (DIPERTAHANKAN & DIPERJELAS)                           */}
-      {/* ===================================================================== */}
-      <div className="bg-white dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-800 p-5 space-y-4">
-        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-          <div>
-            <div className="flex items-center gap-2">
-              <TrendingUp className="w-4 h-4 text-teal-700 dark:text-teal-400 shrink-0" />
-              <h3 className="font-bold text-sm text-slate-900 dark:text-white">
-                Tren Kunjungan &amp; Orang yang Berobat
-              </h3>
+      {/* Level 3 Tier A: Tren Kunjungan (8 cols) + Proporsi Menular vs Tidak Menular (4 cols) */}
+      <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-stretch">
+        <div className="lg:col-span-8 bg-white dark:bg-slate-900 rounded-xl border border-slate-200/90 dark:border-slate-800 p-5 flex flex-col justify-between space-y-4">
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+            <div>
+              <div className="flex items-center gap-2">
+                <TrendingUp className="w-4 h-4 text-teal-700 dark:text-teal-400 shrink-0" />
+                <h2 className="font-semibold text-sm text-slate-900 dark:text-white">
+                  Tren Kunjungan &amp; Pasien Unik
+                </h2>
+              </div>
+              <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5 tabular-nums">
+                {periodeLabel}
+                {peakTrendDay && (
+                  <>
+                    {' · '}
+                    Puncak:{' '}
+                    <strong className="font-medium text-slate-800 dark:text-slate-200">
+                      {peakTrendDay.tooltipTitle} ({peakTrendDay.kunjungan} kunjungan)
+                    </strong>
+                  </>
+                )}
+              </p>
             </div>
-            <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5 tabular-nums">
-              Periode {periodeLabel}
-              {peakTrendDay && (
-                <>
-                  {' · '}
-                  Hari paling ramai:{' '}
-                  <strong className="text-slate-800 dark:text-slate-200">
-                    {peakTrendDay.tooltipTitle} ({peakTrendDay.kunjungan} kunjungan)
-                  </strong>
-                </>
-              )}
-            </p>
-          </div>
 
           <div className="flex flex-wrap items-center gap-4 text-xs font-medium">
             <div className="flex items-center gap-1.5">
@@ -1597,14 +1873,109 @@ export default function Dashboard({ onNavigateToTab, onSelectWbp }: DashboardPro
                 );
               })}
             </div>
+            </div>
+          </div>
+        </div>
+
+        {/* Proporsi Penyakit Menular vs Tidak Menular (4 cols) */}
+        <div className="lg:col-span-4 bg-white dark:bg-slate-900 rounded-xl border border-slate-200/90 dark:border-slate-800 p-5 flex flex-col justify-between space-y-4">
+          <div className="space-y-4">
+            <div>
+              <h2 className="font-semibold text-sm text-slate-900 dark:text-white">
+                Risiko Penularan
+              </h2>
+              <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5 tabular-nums">
+                {totalSemuaKasus} keluhan terdiagnosis
+              </p>
+            </div>
+
+            <div className="space-y-2">
+              <div className="h-2.5 w-full bg-slate-100 dark:bg-slate-800 rounded-full overflow-hidden flex">
+                <div
+                  style={{ width: `${pctMenular}%` }}
+                  className="bg-rose-500 h-full transition-all duration-300"
+                />
+                <div
+                  style={{ width: `${pctTidakMenular}%` }}
+                  className="bg-teal-600 h-full transition-all duration-300"
+                />
+              </div>
+              <div className="flex items-center justify-between text-[11px] text-slate-600 dark:text-slate-400 tabular-nums">
+                <span>
+                  Menular <strong className="font-mono text-rose-600 dark:text-rose-400">{pctMenular}%</strong>
+                </span>
+                <span>
+                  Tidak Menular <strong className="font-mono text-teal-700 dark:text-teal-400">{pctTidakMenular}%</strong>
+                </span>
+              </div>
+            </div>
+
+            <div className="divide-y divide-slate-100 dark:divide-slate-800 border-t border-slate-100 dark:border-slate-800">
+              <button
+                type="button"
+                onClick={() =>
+                  openDrillDownVisits(
+                    'Daftar Kasus Penyakit Menular',
+                    `Menampilkan ${contagiousVisits.length} kunjungan penyakit menular (${periodeLabel})`,
+                    contagiousVisits,
+                    'Menular',
+                    'bg-rose-600 text-white'
+                  )
+                }
+                className="w-full py-3 text-left hover:bg-slate-50 dark:hover:bg-slate-800/40 -mx-2 px-2 rounded-lg transition-colors group"
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-rose-700 dark:text-rose-400">
+                    <Shield className="w-3.5 h-3.5" />
+                    <span>Penyakit Menular</span>
+                  </span>
+                  <span className="font-mono tabular-nums text-sm font-bold text-slate-900 dark:text-white">
+                    {totalKasusMenularCount} kasus
+                  </span>
+                </div>
+                <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-1 truncate">
+                  {contagiousDiseaseBreakdown.length > 0
+                    ? contagiousDiseaseBreakdown
+                        .slice(0, 3)
+                        .map(([name, count]) => `${name} (${count})`)
+                        .join(' · ')
+                    : 'Tidak ada kasus menular'}
+                </p>
+              </button>
+
+              <button
+                type="button"
+                onClick={() =>
+                  openDrillDownVisits(
+                    'Daftar Kasus Penyakit Tidak Menular',
+                    `Menampilkan ${nonContagiousVisits.length} kunjungan penyakit tidak menular (${periodeLabel})`,
+                    nonContagiousVisits,
+                    'Tidak Menular',
+                    'bg-teal-700 text-white'
+                  )
+                }
+                className="w-full py-3 text-left hover:bg-slate-50 dark:hover:bg-slate-800/40 -mx-2 px-2 rounded-lg transition-colors group"
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-teal-700 dark:text-teal-400">
+                    <HeartPulse className="w-3.5 h-3.5" />
+                    <span>Tidak Menular</span>
+                  </span>
+                  <span className="font-mono tabular-nums text-sm font-bold text-slate-900 dark:text-white">
+                    {totalKasusTidakMenular} kasus
+                  </span>
+                </div>
+                <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-1">
+                  {nonContagiousVisits.length} kunjungan rawat jalan
+                </p>
+              </button>
+            </div>
           </div>
         </div>
       </div>
 
-      {/* ===================================================================== */}
-      {/* PETA KAMAR HUNIAN (DIPERTAHANKAN & DITINGKATKAN)                      */}
-      {/* ===================================================================== */}
-      <div className="bg-white dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-800 p-5 space-y-4">
+      {/* Level 3 Tier B: Peta Kamar Hunian (Hairline Block Separation, Zero Nested Card Borders) */}
+      <div className="bg-white dark:bg-slate-900 rounded-xl border border-slate-200/90 dark:border-slate-800 p-5 space-y-4">
         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
           <div>
             <div className="flex items-center gap-2">
@@ -1699,12 +2070,12 @@ export default function Dashboard({ onNavigateToTab, onSelectWbp }: DashboardPro
           </div>
         )}
 
-        {/* Blok & Kotak Kamar */}
-        <div className="space-y-4">
-          {roomHeatmapData.map((b) => (
+        {/* Blok & Kotak Kamar (Hairline separated instead of nested card boxes) */}
+        <div className="divide-y divide-slate-100 dark:divide-slate-800/90">
+          {roomHeatmapData.map((b, blockIdx) => (
             <div
               key={b.blockName}
-              className="p-3.5 rounded-xl border border-slate-200/80 dark:border-slate-800 bg-slate-50/40 dark:bg-slate-950/25"
+              className={blockIdx === 0 ? 'pb-4' : 'pt-4 pb-4 last:pb-0'}
             >
               <div className="flex flex-wrap items-center justify-between gap-2 mb-3">
                 <div className="flex items-center gap-2 text-xs">
@@ -1798,133 +2169,6 @@ export default function Dashboard({ onNavigateToTab, onSelectWbp }: DashboardPro
       </div>
 
       {/* ===================================================================== */}
-      {/* PERBANDINGAN MENULAR VS TIDAK MENULAR (RINGKAS & LANGSUNG)            */}
-      {/* ===================================================================== */}
-      <div className="bg-white dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-800 p-5 space-y-4">
-        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
-          <div>
-            <h3 className="font-bold text-sm text-slate-900 dark:text-white">
-              Penyakit Menular vs Tidak Menular
-            </h3>
-            <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-              Memantau penyakit yang berisiko menular di dalam kamar hunian (flu, gatal kulit, diare)
-            </p>
-          </div>
-          <div className="text-xs font-medium text-slate-600 dark:text-slate-300 tabular-nums">
-            Total {totalSemuaKasus} keluhan terdiagnosis
-          </div>
-        </div>
-
-        {/* Bar Proporsi */}
-        <div className="space-y-2">
-          <div className="h-2.5 w-full bg-slate-100 dark:bg-slate-800 rounded-full overflow-hidden flex">
-            <div
-              style={{ width: `${pctMenular}%` }}
-              className="bg-rose-500 h-full transition-all duration-300"
-            />
-            <div
-              style={{ width: `${pctTidakMenular}%` }}
-              className="bg-teal-600 h-full transition-all duration-300"
-            />
-          </div>
-          <div className="flex flex-wrap justify-between gap-2 text-xs text-slate-600 dark:text-slate-400 tabular-nums">
-            <span>
-              Menular: <strong className="font-mono text-rose-600 dark:text-rose-400">{totalKasusMenularCount}</strong> ({pctMenular}%)
-            </span>
-            <span>
-              Tidak Menular: <strong className="font-mono text-teal-700 dark:text-teal-400">{totalKasusTidakMenular}</strong> ({pctTidakMenular}%)
-            </span>
-          </div>
-        </div>
-
-        <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-          <button
-            type="button"
-            onClick={() =>
-              openDrillDownVisits(
-                'Daftar Kasus Penyakit Menular',
-                `Menampilkan ${contagiousVisits.length} kunjungan penyakit menular (${periodeLabel})`,
-                contagiousVisits,
-                'Menular',
-                'bg-rose-600 text-white'
-              )
-            }
-            className="p-4 rounded-xl border border-slate-200 dark:border-slate-800 hover:border-rose-300 dark:hover:border-rose-800 bg-slate-50/50 dark:bg-slate-800/30 text-left transition-colors group flex flex-col justify-between"
-          >
-            <div>
-              <div className="flex items-center justify-between">
-                <span className="inline-flex items-center gap-1.5 text-xs font-bold text-rose-700 dark:text-rose-400">
-                  <Shield className="w-4 h-4" />
-                  <span>Penyakit Menular</span>
-                </span>
-                <span className="text-xs font-medium text-rose-600 dark:text-rose-400 group-hover:underline">
-                  Lihat pasien →
-                </span>
-              </div>
-              <div className="mt-2 flex items-baseline gap-2 tabular-nums">
-                <span className="text-2xl font-bold font-mono text-slate-900 dark:text-white">
-                  {totalKasusMenularCount}
-                </span>
-                <span className="text-xs text-slate-500 dark:text-slate-400">
-                  kasus ({contagiousVisits.length} kunjungan)
-                </span>
-              </div>
-              <div className="mt-2.5 text-xs text-slate-600 dark:text-slate-300">
-                {contagiousDiseaseBreakdown.length > 0 ? (
-                  <span>
-                    Terbanyak:{' '}
-                    {contagiousDiseaseBreakdown
-                      .slice(0, 3)
-                      .map(([name, count]) => `${name} (${count})`)
-                      .join(' · ')}
-                  </span>
-                ) : (
-                  <span className="text-slate-400">Tidak ada kasus menular pada periode ini.</span>
-                )}
-              </div>
-            </div>
-          </button>
-
-          <button
-            type="button"
-            onClick={() =>
-              openDrillDownVisits(
-                'Daftar Kasus Penyakit Tidak Menular',
-                `Menampilkan ${nonContagiousVisits.length} kunjungan penyakit tidak menular (${periodeLabel})`,
-                nonContagiousVisits,
-                'Tidak Menular',
-                'bg-teal-700 text-white'
-              )
-            }
-            className="p-4 rounded-xl border border-slate-200 dark:border-slate-800 hover:border-teal-300 dark:hover:border-teal-800 bg-slate-50/50 dark:bg-slate-800/30 text-left transition-colors group flex flex-col justify-between"
-          >
-            <div>
-              <div className="flex items-center justify-between">
-                <span className="inline-flex items-center gap-1.5 text-xs font-bold text-teal-700 dark:text-teal-400">
-                  <HeartPulse className="w-4 h-4" />
-                  <span>Penyakit Tidak Menular</span>
-                </span>
-                <span className="text-xs font-medium text-teal-700 dark:text-teal-400 group-hover:underline">
-                  Lihat pasien →
-                </span>
-              </div>
-              <div className="mt-2 flex items-baseline gap-2 tabular-nums">
-                <span className="text-2xl font-bold font-mono text-slate-900 dark:text-white">
-                  {totalKasusTidakMenular}
-                </span>
-                <span className="text-xs text-slate-500 dark:text-slate-400">
-                  kasus ({nonContagiousVisits.length} kunjungan)
-                </span>
-              </div>
-              <p className="mt-2.5 text-xs text-slate-600 dark:text-slate-400">
-                Termasuk pegal/nyeri otot, sakit maag/lambung, tekanan darah tinggi, dan sakit kepala biasa.
-              </p>
-            </div>
-          </button>
-        </div>
-      </div>
-
-      {/* ===================================================================== */}
       {/* BARIS INFORMASI KLINIK: PEMAKAIAN OBAT + KELUHAN PER BAGIAN TUBUH     */}
       {/* ===================================================================== */}
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
@@ -1957,14 +2201,14 @@ export default function Dashboard({ onNavigateToTab, onSelectWbp }: DashboardPro
             {topMedicines.items.length > 0 ? (
               <div className="space-y-3">
                 {topMedicines.items.map((med, idx) => (
-                  <div key={med.obatId} className="space-y-1">
+                  <div key={`${med.obatId}-${med.satuan}`} className="space-y-1">
                     <div className="flex items-baseline justify-between gap-2 text-xs">
                       <div className="font-medium text-slate-800 dark:text-slate-200 truncate">
                         <span className="font-mono text-slate-400 mr-1.5">{idx + 1}.</span>
                         {med.nama}
                       </div>
                       <div className="font-mono tabular-nums font-semibold text-slate-900 dark:text-white whitespace-nowrap shrink-0">
-                        {med.totalQty} {med.satuan}
+                        {formatDecimalId(med.totalQty, 2)} {med.satuan}
                       </div>
                     </div>
                     <div className="h-1.5 w-full bg-slate-100 dark:bg-slate-800 rounded-full overflow-hidden">
@@ -2473,7 +2717,7 @@ export default function Dashboard({ onNavigateToTab, onSelectWbp }: DashboardPro
           aria-modal="true"
           aria-label={drillDown.title}
         >
-          <div className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 shadow-2xl w-full max-w-6xl max-h-[92vh] flex flex-col overflow-hidden">
+          <div className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 shadow-2xl w-full max-w-[96vw] xl:max-w-[1400px] max-h-[92vh] flex flex-col overflow-hidden">
             {/* Header */}
             <div className="p-4 sm:p-5 border-b border-slate-200 dark:border-slate-800 flex items-start justify-between gap-4 bg-slate-50/80 dark:bg-slate-950/40 shrink-0">
               <div className="min-w-0">
@@ -2545,19 +2789,48 @@ export default function Dashboard({ onNavigateToTab, onSelectWbp }: DashboardPro
               </div>
 
               <div className="flex flex-col md:flex-row items-stretch md:items-center justify-between gap-2.5">
-                <div className="relative flex-1 max-w-md">
-                  <Search className="w-4 h-4 absolute left-3 top-1/2 -translate-y-1/2 text-slate-400" />
-                  <input
-                    type="text"
-                    placeholder={
-                      drillDown.isWbpMode
-                        ? 'Cari nama, NIK, kamar, atau kendala BPJS...'
-                        : 'Cari nama, kamar, keluhan, ICD-10, atau obat...'
-                    }
-                    value={drillSearch}
-                    onChange={(e) => setDrillSearch(e.target.value)}
-                    className="w-full pl-9 pr-3 py-1.5 text-xs rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-slate-900 dark:text-white focus:outline-none focus:ring-1 focus:ring-teal-500"
-                  />
+                <div className="flex flex-wrap items-center gap-2 flex-1">
+                  {!drillDown.isWbpMode && (
+                    <div className="inline-flex items-center p-0.5 rounded-lg bg-slate-100 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-[11px] shrink-0">
+                      <button
+                        type="button"
+                        onClick={() => setDrillViewMode('pasienUnik')}
+                        className={`px-2.5 py-1 rounded-md font-semibold transition-colors whitespace-nowrap ${
+                          drillViewMode === 'pasienUnik'
+                            ? 'bg-teal-700 text-white shadow-2xs'
+                            : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
+                        }`}
+                      >
+                        Pasien Unik ({drillSummary.uniquePatients ?? 0})
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setDrillViewMode('kunjungan')}
+                        className={`px-2.5 py-1 rounded-md font-semibold transition-colors whitespace-nowrap ${
+                          drillViewMode === 'kunjungan'
+                            ? 'bg-teal-700 text-white shadow-2xs'
+                            : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
+                        }`}
+                      >
+                        Daftar Kunjungan ({drillSummary.total})
+                      </button>
+                    </div>
+                  )}
+
+                  <div className="relative flex-1 min-w-[200px] max-w-md">
+                    <Search className="w-4 h-4 absolute left-3 top-1/2 -translate-y-1/2 text-slate-400" />
+                    <input
+                      type="text"
+                      placeholder={
+                        drillDown.isWbpMode
+                          ? 'Cari nama, NIK, kamar, atau kendala BPJS...'
+                          : 'Cari nama, NIK, no. reg, alamat, keluhan, atau obat...'
+                      }
+                      value={drillSearch}
+                      onChange={(e) => setDrillSearch(e.target.value)}
+                      className="w-full pl-9 pr-3 py-1.5 text-xs rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-slate-900 dark:text-white focus:outline-none focus:ring-1 focus:ring-teal-500"
+                    />
+                  </div>
                 </div>
 
                 <div className="flex flex-wrap items-center gap-2">
@@ -2591,9 +2864,16 @@ export default function Dashboard({ onNavigateToTab, onSelectWbp }: DashboardPro
                         <select
                           aria-label="Urutkan daftar"
                           value={drillSort}
-                          onChange={(e) => setDrillSort(e.target.value as 'terbaru' | 'terlama' | 'nama')}
+                          onChange={(e) =>
+                            setDrillSort(e.target.value as 'terbaru' | 'terlama' | 'nama' | 'terbanyak')
+                          }
                           className="bg-transparent text-slate-700 dark:text-slate-200 font-medium focus:outline-none"
                         >
+                          {drillViewMode === 'pasienUnik' && (
+                            <option value="terbanyak" className="dark:bg-slate-900">
+                              Kunjungan Terbanyak
+                            </option>
+                          )}
                           <option value="terbaru" className="dark:bg-slate-900">Terbaru</option>
                           <option value="terlama" className="dark:bg-slate-900">Terlama</option>
                           <option value="nama" className="dark:bg-slate-900">Nama A–Z</option>
@@ -2605,7 +2885,7 @@ export default function Dashboard({ onNavigateToTab, onSelectWbp }: DashboardPro
                   <button
                     type="button"
                     onClick={handleCopyDrilldownText}
-                    className="px-3 py-1.5 text-xs font-semibold rounded-lg border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 flex items-center gap-1.5 text-slate-700 dark:text-slate-300 transition-colors"
+                    className="px-2.5 py-1.5 text-xs font-semibold rounded-lg border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 flex items-center gap-1.5 text-slate-700 dark:text-slate-300 transition-colors whitespace-nowrap shrink-0"
                   >
                     {copiedSuccess ? (
                       <>
@@ -2615,9 +2895,51 @@ export default function Dashboard({ onNavigateToTab, onSelectWbp }: DashboardPro
                     ) : (
                       <>
                         <Copy className="w-3.5 h-3.5" />
-                        <span>Salin Daftar</span>
+                        <span>Salin</span>
                       </>
                     )}
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => {
+                      void handleDownloadDrilldownExcel();
+                    }}
+                    className="px-2.5 py-1.5 text-xs font-medium rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 hover:bg-slate-50 dark:hover:bg-slate-700 text-emerald-700 dark:text-emerald-300 flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0"
+                    title="Unduh file Microsoft Excel (.xlsx)"
+                  >
+                    <FileSpreadsheet className="w-3.5 h-3.5" />
+                    <span>Excel</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={handleDownloadDrilldownWord}
+                    className="px-2.5 py-1.5 text-xs font-medium rounded-lg border border-indigo-200 dark:border-indigo-800/80 bg-white dark:bg-slate-800 hover:bg-slate-50 dark:hover:bg-slate-700 text-indigo-700 dark:text-indigo-300 flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0"
+                    title="Unduh dokumen Word (.docx) resmi lengkap dengan Kop Surat & tanda tangan"
+                  >
+                    <FileText className="w-3.5 h-3.5" />
+                    <span>Word</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={handleDownloadDrilldownPdf}
+                    className="px-2.5 py-1.5 text-xs font-medium rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 hover:bg-slate-50 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0"
+                    title="Unduh PDF resmi lengkap dengan Kop Surat & tanda tangan"
+                  >
+                    <Download className="w-3.5 h-3.5" />
+                    <span>PDF</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={handlePrintDrilldown}
+                    className="px-3 py-1.5 text-xs font-bold rounded-lg bg-teal-700 hover:bg-teal-800 text-white flex items-center gap-1.5 transition-colors shadow-2xs whitespace-nowrap shrink-0"
+                    title="Cetak laporan resmi lengkap dengan Kop Surat & footer tanda tangan"
+                  >
+                    <Printer className="w-3.5 h-3.5" />
+                    <span>Cetak</span>
                   </button>
                 </div>
               </div>
@@ -2773,6 +3095,225 @@ export default function Dashboard({ onNavigateToTab, onSelectWbp }: DashboardPro
                     )}
                   </div>
                 </>
+              ) : drillViewMode === 'pasienUnik' ? (
+                <>
+                  {/* Desktop Unique Patients Table (7 kolom proporsional, anti-terpotong untuk nomor 3+ digit) */}
+                  <div className="hidden md:block border border-slate-200 dark:border-slate-800 rounded-xl overflow-x-auto">
+                    <table className="w-full min-w-[1060px] text-xs text-left border-collapse">
+                      <thead className="bg-slate-100 dark:bg-slate-800 font-semibold text-slate-700 dark:text-slate-300 sticky top-0 z-10 border-b border-slate-200 dark:border-slate-700">
+                        <tr>
+                          <th className="py-2.5 px-3 w-14 min-w-[56px] text-center whitespace-nowrap border-r border-slate-200/80 dark:border-slate-700/80">
+                            No
+                          </th>
+                          <th className="py-2.5 px-3 min-w-[160px] w-[15%] border-r border-slate-200/80 dark:border-slate-700/80">
+                            Nama
+                          </th>
+                          <th className="py-2.5 px-3 min-w-[144px] w-[12%] whitespace-nowrap border-r border-slate-200/80 dark:border-slate-700/80">
+                            NIK
+                          </th>
+                          <th className="py-2.5 px-3 min-w-[130px] w-[11%] border-r border-slate-200/80 dark:border-slate-700/80">
+                            No. Registrasi
+                          </th>
+                          <th className="py-2.5 px-3 min-w-[104px] w-[9%] text-center whitespace-nowrap border-r border-slate-200/80 dark:border-slate-700/80">
+                            Tanggal Lahir
+                          </th>
+                          <th className="py-2.5 px-3 min-w-[170px] w-[16%] border-r border-slate-200/80 dark:border-slate-700/80">
+                            Alamat
+                          </th>
+                          <th className="py-2.5 px-3 min-w-[330px] w-[37%]">
+                            Keluhan, Diagnosis &amp; Obat
+                          </th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-slate-200/80 dark:divide-slate-800">
+                        {uniquePatientRows.length > 0 ? (
+                          uniquePatientRows.map((p, idx) => (
+                            <tr key={p.key} className="hover:bg-slate-50/90 dark:hover:bg-slate-800/40 align-top">
+                              <td className="py-2.5 px-3 text-center font-mono tabular-nums text-slate-500 dark:text-slate-400 whitespace-nowrap border-r border-slate-100 dark:border-slate-800">
+                                {idx + 1}
+                              </td>
+                              <td className="py-2.5 px-3 border-r border-slate-100 dark:border-slate-800">
+                                {p.wbp ? (
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      setDrillDown((prev) => ({ ...prev, isOpen: false }));
+                                      onSelectWbp(p.wbp!);
+                                    }}
+                                    className="font-semibold text-slate-900 dark:text-white hover:text-teal-700 dark:hover:text-teal-400 hover:underline text-left"
+                                  >
+                                    {p.nama}
+                                  </button>
+                                ) : (
+                                  <div className="font-semibold text-slate-900 dark:text-white">{p.nama}</div>
+                                )}
+                                <div className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[11px]">
+                                  {p.wbp ? (
+                                    <button
+                                      type="button"
+                                      onClick={() => {
+                                        setDrillDown((prev) => ({ ...prev, isOpen: false }));
+                                        onSelectWbp(p.wbp!);
+                                      }}
+                                      className="text-teal-700 dark:text-teal-400 font-medium hover:underline"
+                                    >
+                                      Rekam Medis →
+                                    </button>
+                                  ) : (
+                                    <span className="text-slate-400">Non-WBP</span>
+                                  )}
+                                  {p.hasMenular && (
+                                    <span className="text-rose-600 dark:text-rose-400 font-semibold">
+                                      · Menular
+                                    </span>
+                                  )}
+                                  {p.hasPerhatian && (
+                                    <span className="text-amber-700 dark:text-amber-400 font-semibold">
+                                      · Perhatian
+                                    </span>
+                                  )}
+                                </div>
+                              </td>
+                              <td className="py-2.5 px-3 font-mono tabular-nums text-[11px] text-slate-700 dark:text-slate-300 whitespace-nowrap border-r border-slate-100 dark:border-slate-800">
+                                {p.nik}
+                              </td>
+                              <td className="py-2.5 px-3 font-mono tabular-nums text-[11px] text-slate-700 dark:text-slate-300 break-words border-r border-slate-100 dark:border-slate-800">
+                                {p.noReg}
+                              </td>
+                              <td className="py-2.5 px-3 text-center font-mono tabular-nums text-[11px] text-slate-700 dark:text-slate-300 whitespace-nowrap border-r border-slate-100 dark:border-slate-800">
+                                {p.tanggalLahir}
+                              </td>
+                              <td className="py-2.5 px-3 text-[11px] text-slate-700 dark:text-slate-300 leading-relaxed break-words border-r border-slate-100 dark:border-slate-800">
+                                {p.alamat}
+                              </td>
+                              <td className="py-2 px-3 text-[11px] text-slate-700 dark:text-slate-300">
+                                <div className="divide-y divide-slate-200/70 dark:divide-slate-700/70">
+                                  {p.visitDetails.map((vd, vIdx) => (
+                                    <div
+                                      key={vd.visitId || `${p.key}-${vIdx}`}
+                                      className={vIdx === 0 ? 'pb-1.5' : 'py-1.5'}
+                                    >
+                                      <div className="font-mono tabular-nums font-bold text-teal-800 dark:text-teal-300 mb-0.5">
+                                        {formatVisitDateTimeLabel(vd.tanggal, vd.jamKunjungan)}
+                                      </div>
+                                      <div className="grid grid-cols-[74px_1fr] gap-x-2 gap-y-0.5 leading-snug">
+                                        <span className="font-semibold text-slate-500 dark:text-slate-400">
+                                          Keluhan
+                                        </span>
+                                        <span className="text-slate-800 dark:text-slate-200">
+                                          {vd.keluhanText}
+                                        </span>
+                                        <span className="font-semibold text-slate-500 dark:text-slate-400">
+                                          Diagnosis
+                                        </span>
+                                        <span className="font-medium text-slate-900 dark:text-white">
+                                          {vd.diagnosisText}
+                                        </span>
+                                        <span className="font-semibold text-slate-500 dark:text-slate-400">
+                                          Obat
+                                        </span>
+                                        <span className="text-slate-800 dark:text-slate-200">
+                                          {vd.obatText}
+                                        </span>
+                                      </div>
+                                    </div>
+                                  ))}
+                                </div>
+                              </td>
+                            </tr>
+                          ))
+                        ) : (
+                          <tr>
+                            <td colSpan={7} className="py-10 text-center text-slate-400">
+                              Tidak ditemukan data pasien unik yang cocok dengan pencarian.
+                            </td>
+                          </tr>
+                        )}
+                      </tbody>
+                    </table>
+                  </div>
+
+                  {/* Mobile Unique Patients Cards */}
+                  <div className="md:hidden space-y-2.5">
+                    {uniquePatientRows.length > 0 ? (
+                      uniquePatientRows.map((p, idx) => (
+                        <div
+                          key={p.key}
+                          className="p-3 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-800/30 space-y-2 text-xs"
+                        >
+                          <div className="flex items-start justify-between gap-2 pb-1.5 border-b border-slate-200/70 dark:border-slate-700/70">
+                            <div className="min-w-0">
+                              {p.wbp ? (
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setDrillDown((prev) => ({ ...prev, isOpen: false }));
+                                    onSelectWbp(p.wbp!);
+                                  }}
+                                  className="font-semibold text-slate-900 dark:text-white hover:text-teal-700 dark:hover:text-teal-400 text-left"
+                                >
+                                  <span className="font-mono tabular-nums text-slate-400 mr-1">{idx + 1}.</span>
+                                  {p.nama}
+                                </button>
+                              ) : (
+                                <div className="font-semibold text-slate-900 dark:text-white">
+                                  <span className="font-mono tabular-nums text-slate-400 mr-1">{idx + 1}.</span>
+                                  {p.nama}
+                                </div>
+                              )}
+                              <div className="text-[11px] font-mono tabular-nums text-slate-500 dark:text-slate-400 mt-0.5">
+                                NIK: {p.nik} · Reg: {p.noReg}
+                              </div>
+                              <div className="text-[11px] text-slate-600 dark:text-slate-300 mt-0.5">
+                                Tgl Lahir: <span className="font-mono tabular-nums">{p.tanggalLahir}</span> · {p.alamat}
+                              </div>
+                            </div>
+                            {p.wbp ? (
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setDrillDown((prev) => ({ ...prev, isOpen: false }));
+                                  onSelectWbp(p.wbp!);
+                                }}
+                                className="text-[11px] font-semibold text-teal-700 dark:text-teal-400 shrink-0"
+                              >
+                                Rekam Medis →
+                              </button>
+                            ) : (
+                              <span className="text-[10px] text-slate-400 shrink-0">Non-WBP</span>
+                            )}
+                          </div>
+
+                          <div className="divide-y divide-slate-200/70 dark:divide-slate-700/70 text-[11px]">
+                            {p.visitDetails.map((vd, vIdx) => (
+                              <div
+                                key={vd.visitId || `${p.key}-m-${vIdx}`}
+                                className={vIdx === 0 ? 'pb-1.5' : 'py-1.5'}
+                              >
+                                <div className="font-mono tabular-nums font-bold text-teal-800 dark:text-teal-300">
+                                  {formatVisitDateTimeLabel(vd.tanggal, vd.jamKunjungan)}
+                                </div>
+                                <div className="text-slate-700 dark:text-slate-300 mt-0.5">
+                                  <span className="font-semibold">Keluhan:</span> {vd.keluhanText}
+                                </div>
+                                <div className="text-slate-800 dark:text-slate-200">
+                                  <span className="font-semibold">Diagnosis:</span> {vd.diagnosisText}
+                                </div>
+                                <div className="text-slate-700 dark:text-slate-300">
+                                  <span className="font-semibold">Obat:</span> {vd.obatText}
+                                </div>
+                              </div>
+                            ))}
+                          </div>
+                        </div>
+                      ))
+                    ) : (
+                      <p className="py-8 text-center text-xs text-slate-400">
+                        Tidak ditemukan data pasien unik yang cocok dengan pencarian.
+                      </p>
+                    )}
+                  </div>
+                </>
               ) : (
                 <>
                   {/* Desktop Visit Table */}
@@ -2782,6 +3323,7 @@ export default function Dashboard({ onNavigateToTab, onSelectWbp }: DashboardPro
                         <tr>
                           <th className="py-2.5 px-3 w-8 text-center">No</th>
                           <th className="py-2.5 px-3 w-24">Tanggal</th>
+                          <th className="py-2.5 px-3 w-24 whitespace-nowrap">Jam</th>
                           <th className="py-2.5 px-3">Pasien &amp; Kamar</th>
                           <th className="py-2.5 px-3">Keluhan &amp; Penyakit (ICD-10)</th>
                           <th className="py-2.5 px-3">Resep Obat / Terapi</th>
@@ -2812,6 +3354,9 @@ export default function Dashboard({ onNavigateToTab, onSelectWbp }: DashboardPro
                                       {v.is_duplicate ? 'Dobel hari sama' : `Sering (${v.frequent_count}x)`}
                                     </div>
                                   )}
+                                </td>
+                                <td className="py-2.5 px-3 font-mono tabular-nums text-slate-600 dark:text-slate-300 whitespace-nowrap">
+                                  {formatJamWitaOrDash(v.jam_kunjungan)}
                                 </td>
                                 <td className="py-2.5 px-3">
                                   {linkedWbp ? (
@@ -2872,7 +3417,8 @@ export default function Dashboard({ onNavigateToTab, onSelectWbp }: DashboardPro
                                             {r.obat_nama || r.nama_obat}
                                           </span>
                                           <span className="font-mono tabular-nums text-[10px] text-teal-700 dark:text-teal-300">
-                                            ({r.jumlah_diberikan} {r.satuan_terkecil || r.satuan || 'pcs'})
+                                            ({formatDecimalId(Number(r.jumlah_diberikan), 2)}{' '}
+                                            {r.satuan_pemberian || r.satuan_terkecil || r.satuan || 'pcs'})
                                           </span>
                                         </div>
                                       ))}
@@ -2907,7 +3453,7 @@ export default function Dashboard({ onNavigateToTab, onSelectWbp }: DashboardPro
                           })
                         ) : (
                           <tr>
-                            <td colSpan={6} className="py-10 text-center text-slate-400">
+                            <td colSpan={7} className="py-10 text-center text-slate-400">
                               Tidak ditemukan data kunjungan yang cocok dengan pencarian.
                             </td>
                           </tr>
@@ -2949,7 +3495,7 @@ export default function Dashboard({ onNavigateToTab, onSelectWbp }: DashboardPro
                                   <div className="font-semibold text-slate-900 dark:text-white">{v.nama}</div>
                                 )}
                                 <div className="text-[11px] text-slate-500 dark:text-slate-400 font-mono tabular-nums">
-                                  {v.tanggal} · Kamar {v.kamar || linkedWbp?.kamar || '-'}
+                                  {formatVisitDateTimeLabel(v.tanggal, v.jam_kunjungan)} · Kamar {v.kamar || linkedWbp?.kamar || '-'}
                                 </div>
                               </div>
                               {linkedWbp ? (
@@ -2994,7 +3540,7 @@ export default function Dashboard({ onNavigateToTab, onSelectWbp }: DashboardPro
                                 ? resepItems
                                     .map(
                                       (r) =>
-                                        `${r.obat_nama || r.nama_obat} (${r.jumlah_diberikan} ${r.satuan_terkecil || r.satuan || 'pcs'})`
+                                        `${r.obat_nama || r.nama_obat} (${formatDecimalId(Number(r.jumlah_diberikan), 2)} ${r.satuan_pemberian || r.satuan_terkecil || r.satuan || 'pcs'})`
                                     )
                                     .join(', ')
                                 : v.terapi || '-'}

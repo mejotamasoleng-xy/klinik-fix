@@ -21,38 +21,62 @@ import {
   X,
   FileText,
   Search,
-  Pill,
   RefreshCw,
+  Zap,
+  Activity,
 } from 'lucide-react';
+import PageHeader from './ui/PageHeader';
+import ResepObatPicker, {
+  findMissingSpuitInResep,
+  formatResepSummary as formatResepSummaryItems,
+  type ResepObatPickerHandle,
+} from './ResepObatPicker';
+import { getBatchBadgeColor } from '../lib/batchBpjsUtils';
 import {
   CalculatedKunjungan,
   KunjunganItem,
   MasterObatItem,
+  ObservasiItem,
   ReferensiItem,
   ResepObatItem,
   WbpItem,
 } from '../types';
 import {
   calculateUsia,
+  compareVisitsDesc,
   dateToInputFormat,
-  determineBlokByKamar,
-  formatSetaraKotak,
+  formatJamWita,
+  formatVisitDateTimeLabel,
+  getObservasiStatusLabel,
   getTodayFormatted,
   getWitaTodayDate,
+  hasObservasiLogContent,
   inputFormatToDate,
   parseDate,
   store,
   useStoreSync,
 } from '../lib/storage';
+import {
+  convertResepQtyToBaseStock,
+  formatDecimalId,
+  formatVialDanMl,
+  roundQty,
+} from '../lib/pharmacyVialUtils';
 import { TOP_QUICK_CHIPS } from '../data/initialData';
 import { confirmDialog, showToast } from '../lib/feedback';
+import {
+  matchesPreparedTextQuery,
+  normalizeSearchText,
+  prepareSearchQuery,
+  searchWbpList,
+} from '../lib/patientSearch';
 
 interface DailyInputProps {
   onOpenMedicalRecord: (wbp: WbpItem) => void;
   onRefreshData?: () => void;
 }
 
-export default function DailyInput({ onOpenMedicalRecord }: DailyInputProps) {
+export default function DailyInput({ onOpenMedicalRecord, onRefreshData }: DailyInputProps) {
   const storeVersion = useStoreSync();
   // Form fields
   const [tanggal, setTanggal] = useState<string>(getTodayFormatted());
@@ -65,17 +89,24 @@ export default function DailyInput({ onOpenMedicalRecord }: DailyInputProps) {
   const [terapi, setTerapi] = useState<string>('');
   const [terapiManualTouched, setTerapiManualTouched] = useState<boolean>(false);
   const [resepItems, setResepItems] = useState<ResepObatItem[]>([]);
-  const [obatSearch, setObatSearch] = useState<string>('');
-  const [showObatDropdown, setShowObatDropdown] = useState<boolean>(false);
+  // Observation trigger fields
+  const [masukObservasi, setMasukObservasi] = useState<boolean>(false);
+  const [obsAlasan, setObsAlasan] = useState<string>('');
+  const [obsTd, setObsTd] = useState<string>('');
+  const [obsSuhu, setObsSuhu] = useState<string>('');
+  const [obsNadi, setObsNadi] = useState<string>('');
+  const [obsRr, setObsRr] = useState<string>('');
+  const [obsSpo2, setObsSpo2] = useState<string>('');
+  const [obsCatatanAwal, setObsCatatanAwal] = useState<string>('');
 
   // UI States
-  const [searchSuggestions, setSearchSuggestions] = useState<WbpItem[]>([]);
   const [showSuggestions, setShowSuggestions] = useState<boolean>(false);
+  const [activeSuggestionIdx, setActiveSuggestionIdx] = useState<number>(0);
   const [editingVisitId, setEditingVisitId] = useState<string | null>(null);
   const [saveStatus, setSaveStatus] = useState<'idle' | 'saving' | 'saved' | 'error'>('idle');
   const [activeComplaintDropdown, setActiveComplaintDropdown] = useState<1 | 2 | 3 | null>(null);
   const [showQuickChips, setShowQuickChips] = useState<boolean>(false);
-  const [undoItem, setUndoItem] = useState<{ id: string; action: 'save' | 'delete'; data?: KunjunganItem } | null>(null);
+  const [undoItem, setUndoItem] = useState<{ id: string; action: 'save' | 'delete' | 'pakai_klinik'; data?: KunjunganItem } | null>(null);
   const [toastMessage, setToastMessage] = useState<string | null>(null);
 
   // New Complaint modal state (Inline Referensi Adder)
@@ -100,6 +131,7 @@ export default function DailyInput({ onOpenMedicalRecord }: DailyInputProps) {
   const namaInputRef = useRef<HTMLInputElement>(null);
   const keluhan1InputRef = useRef<HTMLInputElement>(null);
   const terapiInputRef = useRef<HTMLInputElement>(null);
+  const resepPickerRef = useRef<ResepObatPickerHandle>(null);
 
   // Data cache
   const [allKunjungan, setAllKunjungan] = useState<CalculatedKunjungan[]>([]);
@@ -107,6 +139,7 @@ export default function DailyInput({ onOpenMedicalRecord }: DailyInputProps) {
   const [wbpList, setWbpList] = useState<WbpItem[]>([]);
   const [masterObatList, setMasterObatList] = useState<MasterObatItem[]>([]);
   const [allResepList, setAllResepList] = useState<ResepObatItem[]>([]);
+  const [observasiList, setObservasiList] = useState<ObservasiItem[]>([]);
   const [pengaturan, setPengaturan] = useState(store.getPengaturan());
 
   const reloadData = () => {
@@ -115,6 +148,7 @@ export default function DailyInput({ onOpenMedicalRecord }: DailyInputProps) {
     setWbpList(store.getWbpList());
     setMasterObatList(store.getMasterObatList(false));
     setAllResepList(store.getResepObatList());
+    setObservasiList(store.getObservasiList(false));
     setPengaturan(store.getPengaturan());
   };
 
@@ -127,8 +161,6 @@ export default function DailyInput({ onOpenMedicalRecord }: DailyInputProps) {
   useEffect(() => {
     setShowAllLimit(100);
   }, [tableFilterDate, tableSearch, tableStatusFilter]);
-
-  const activeObatList = useMemo(() => masterObatList.filter((o) => o.aktif), [masterObatList]);
 
   const masterObatMap = useMemo(() => {
     const map = new Map<string, MasterObatItem>();
@@ -148,98 +180,160 @@ export default function DailyInput({ onOpenMedicalRecord }: DailyInputProps) {
     return map;
   }, [allResepList]);
 
-  const formatResepSummary = (items: ResepObatItem[]): string => {
-    return items
-      .filter((i) => i.obat_id && Number(i.jumlah_diberikan) > 0)
-      .map((item) => {
-        const obat = masterObatMap.get(item.obat_id);
-        const labelNama = item.obat_nama || (obat ? `${obat.nama} ${obat.kekuatan}`.trim() : 'Obat');
-        const satuan = item.satuan_terkecil || obat?.satuan_terkecil || 'satuan';
-        return `${labelNama} (${item.jumlah_diberikan} ${satuan})`;
-      })
-      .join('; ');
-  };
+  const observasiByKunjunganId = useMemo(() => {
+    const map = new Map<string, ObservasiItem>();
+    observasiList.forEach((o) => {
+      if (o.kunjungan_id && !map.has(o.kunjungan_id)) {
+        map.set(o.kunjungan_id, o);
+      }
+    });
+    return map;
+  }, [observasiList]);
+
+  const existingActiveObservasi = useMemo(() => {
+    if (!selectedWbp && !namaInput.trim()) return undefined;
+    return store.getActiveObservasiForPatient({
+      wbpId: selectedWbp?.id,
+      nik: selectedWbp?.nik,
+      nama: selectedWbp ? selectedWbp.nama : namaInput,
+    });
+  }, [selectedWbp, namaInput, storeVersion]);
+
+  const editingVisitObservasi = useMemo(
+    () => (editingVisitId ? observasiByKunjunganId.get(editingVisitId) : undefined),
+    [editingVisitId, observasiByKunjunganId]
+  );
+
+  const otherActiveObservasi = useMemo(() => {
+    if (!existingActiveObservasi) return undefined;
+    if (editingVisitObservasi && existingActiveObservasi.id === editingVisitObservasi.id) {
+      return undefined;
+    }
+    return existingActiveObservasi;
+  }, [existingActiveObservasi, editingVisitObservasi]);
+
+  const editingOldQtyByObat = useMemo(() => {
+    const map = new Map<string, number>();
+    if (!editingVisitId) return map;
+    const oldItems = resepByKunjunganId.get(editingVisitId) || [];
+    for (const r of oldItems) {
+      if (r.potong_stok === false) continue;
+      const obat = masterObatMap.get(r.obat_id);
+      const baseQty = convertResepQtyToBaseStock({
+        jumlahDiberikan: r.jumlah_diberikan || 0,
+        satuanPemberian: r.satuan_pemberian,
+        potongStok: r.potong_stok,
+        isiPerVialMl: r.isi_per_vial_ml ?? obat?.isi_per_vial_ml ?? 0,
+        satuanTerkecil: r.satuan_terkecil ?? obat?.satuan_terkecil,
+      });
+      map.set(r.obat_id, roundQty((map.get(r.obat_id) ?? 0) + baseQty, 6));
+    }
+    return map;
+  }, [editingVisitId, resepByKunjunganId, masterObatMap]);
+
+  const formatResepSummary = (items: ResepObatItem[]): string =>
+    formatResepSummaryItems(items, masterObatMap);
 
   const syncTerapiFromResep = (items: ResepObatItem[], force = false) => {
     if (!force && terapiManualTouched) return;
     setTerapi(formatResepSummary(items));
   };
 
-  const handleAddObatToResep = (obat: MasterObatItem) => {
-    const alreadyExists = resepItems.some((r) => r.obat_id === obat.id);
-    if (alreadyExists) {
-      setToastMessage(`Obat "${obat.nama} ${obat.kekuatan}" sudah ada di daftar resep.`);
-      setObatSearch('');
-      setShowObatDropdown(false);
-      return;
+
+
+  // Pre-indexed visit lookups & searchable text (built once per allKunjungan change, never per keystroke)
+  const visitCheckIndex = useMemo(() => {
+    const byWbpId = new Map<string, { id: string; tanggal: string; timeMs: number }[]>();
+    const byCleanName = new Map<string, { id: string; tanggal: string; timeMs: number }[]>();
+    const createdMsByVisitId = new Map<string, number>();
+    const searchTextByVisitId = new Map<string, string>();
+
+    for (let i = 0; i < allKunjungan.length; i++) {
+      const k = allKunjungan[i];
+      const visitDate = parseDate(k.tanggal);
+      const timeMs = visitDate ? visitDate.getTime() : 0;
+      const entry = { id: k.id, tanggal: k.tanggal, timeMs };
+
+      if (k.wbp_id) {
+        let arr = byWbpId.get(k.wbp_id);
+        if (!arr) {
+          arr = [];
+          byWbpId.set(k.wbp_id, arr);
+        }
+        arr.push(entry);
+      }
+
+      const cleanName = normalizeSearchText(k.nama);
+      if (cleanName) {
+        let arr = byCleanName.get(cleanName);
+        if (!arr) {
+          arr = [];
+          byCleanName.set(cleanName, arr);
+        }
+        arr.push(entry);
+      }
+
+      createdMsByVisitId.set(k.id, k.dibuat_pada ? Date.parse(k.dibuat_pada) || 0 : 0);
+      searchTextByVisitId.set(
+        k.id,
+        normalizeSearchText(
+          [
+            k.nama,
+            k.nik,
+            k.kamar,
+            k.wbp?.blok,
+            k.wbp?.no_reg_instansi,
+            k.keluhan1,
+            k.keluhan2,
+            k.keluhan3,
+            k.penyakit1,
+            k.penyakit2,
+            k.penyakit3,
+            k.icd10_1,
+            k.icd10_2,
+            k.icd10_3,
+            k.terapi,
+            k.jam_kunjungan,
+          ]
+            .filter(Boolean)
+            .join(' ')
+        )
+      );
     }
 
-    const newItem: ResepObatItem = {
-      id: `resep-tmp-${Date.now()}-${Math.random().toString(36).substring(2, 6)}`,
-      kunjungan_id: editingVisitId || '',
-      obat_id: obat.id,
-      jumlah_diberikan: 1,
-      is_manual_edited: true,
-      nama_obat: obat.nama,
-      obat_nama: `${obat.nama} ${obat.kekuatan}`.trim(),
-      kekuatan: obat.kekuatan,
-      obat_kekuatan: obat.kekuatan,
-      satuan_terkecil: obat.satuan_terkecil,
-      satuan: obat.satuan_terkecil,
-      isi_per_kotak: obat.isi_per_kotak,
-      isi_per_strip: obat.isi_per_strip ?? 0,
+    return {
+      byWbpId,
+      byCleanName,
+      createdMsByVisitId,
+      searchTextByVisitId,
     };
+  }, [allKunjungan]);
 
-    const next = [...resepItems, newItem];
-    setResepItems(next);
-    syncTerapiFromResep(next);
-    setObatSearch('');
-    setShowObatDropdown(false);
-  };
+  const wbpByNormName = useMemo(() => {
+    const map = new Map<string, WbpItem>();
+    for (let i = 0; i < wbpList.length; i++) {
+      const key = normalizeSearchText(wbpList[i].nama);
+      if (key && !map.has(key)) {
+        map.set(key, wbpList[i]);
+      }
+    }
+    return map;
+  }, [wbpList]);
 
-  const handleUpdateResepItem = (idx: number, patch: Partial<ResepObatItem>) => {
-    const next = resepItems.map((item, i) => (i === idx ? { ...item, ...patch } : item));
-    setResepItems(next);
-    syncTerapiFromResep(next);
-  };
-
-  const handleRemoveResepItem = (idx: number) => {
-    const next = resepItems.filter((_, i) => i !== idx);
-    setResepItems(next);
-    syncTerapiFromResep(next);
-  };
-
-  // Filter today's or selected date's visits (memoized to avoid re-sorting on every form keystroke)
+  // Filter today's or selected date's visits (uses pre-indexed search text & pre-parsed timestamps)
   const baseFilteredVisits = useMemo(() => {
-    const q = tableSearch.trim().toLowerCase();
+    const pq = prepareSearchQuery(tableSearch);
+    const hasQuery = Boolean(pq.norm);
+
     return allKunjungan
       .filter((k) => {
-        const matchDate = tableFilterDate ? k.tanggal === tableFilterDate : true;
-        if (!matchDate) return false;
-        if (!q) return true;
-        return (
-          k.nama.toLowerCase().includes(q) ||
-          (k.nik && k.nik.toLowerCase().includes(q)) ||
-          (k.kamar && k.kamar.toLowerCase().includes(q)) ||
-          (k.wbp?.blok && k.wbp.blok.toLowerCase().includes(q)) ||
-          k.keluhan1.toLowerCase().includes(q) ||
-          (k.keluhan2 && k.keluhan2.toLowerCase().includes(q)) ||
-          (k.keluhan3 && k.keluhan3.toLowerCase().includes(q)) ||
-          (k.penyakit1 && k.penyakit1.toLowerCase().includes(q)) ||
-          (k.penyakit2 && k.penyakit2.toLowerCase().includes(q)) ||
-          (k.penyakit3 && k.penyakit3.toLowerCase().includes(q)) ||
-          (k.icd10_1 && k.icd10_1.toLowerCase().includes(q)) ||
-          (k.icd10_2 && k.icd10_2.toLowerCase().includes(q)) ||
-          (k.icd10_3 && k.icd10_3.toLowerCase().includes(q)) ||
-          (k.terapi && k.terapi.toLowerCase().includes(q))
-        );
+        if (tableFilterDate && k.tanggal !== tableFilterDate) return false;
+        if (!hasQuery) return true;
+        const haystack = visitCheckIndex.searchTextByVisitId.get(k.id) || '';
+        return matchesPreparedTextQuery(haystack, pq);
       })
-      .sort((a, b) => {
-        const timeA = a.dibuat_pada ? Date.parse(a.dibuat_pada) || 0 : 0;
-        const timeB = b.dibuat_pada ? Date.parse(b.dibuat_pada) || 0 : 0;
-        return timeB - timeA;
-      });
-  }, [allKunjungan, tableFilterDate, tableSearch]);
+      .sort(compareVisitsDesc);
+  }, [allKunjungan, visitCheckIndex, tableFilterDate, tableSearch]);
 
   const tableSummaryCounts = useMemo(() => {
     let menular = 0;
@@ -294,23 +388,28 @@ export default function DailyInput({ onOpenMedicalRecord }: DailyInputProps) {
     return filteredVisits.slice(0, showAllLimit);
   }, [filteredVisits, tableFilterDate, showAllLimit]);
 
+  // Ranked patient autocomplete suggestions (memoized with pre-indexed WeakMap)
+  const searchSuggestions = useMemo(() => {
+    if (!namaInput.trim()) return [];
+    return searchWbpList(wbpList, namaInput, { limit: 12 });
+  }, [wbpList, namaInput]);
+
+  useEffect(() => {
+    setActiveSuggestionIdx(0);
+  }, [namaInput, wbpList]);
+
   // Handle typing name
   const handleNamaChange = (val: string) => {
     setNamaInput(val);
+    setActiveSuggestionIdx(0);
     if (!val.trim()) {
       setSelectedWbp(null);
-      setSearchSuggestions([]);
       setShowSuggestions(false);
       return;
     }
-    const clean = val.trim().toLowerCase();
-    const matches = wbpList.filter(
-      (w) =>
-        w.nama.toLowerCase().includes(clean) ||
-        (w.nik && w.nik.toLowerCase().includes(clean)) ||
-        (w.no_reg_instansi && w.no_reg_instansi.toLowerCase().includes(clean))
-    );
-    setSearchSuggestions(matches.slice(0, 6));
+    if (selectedWbp && val.trim() !== selectedWbp.nama.trim()) {
+      setSelectedWbp(null);
+    }
     setShowSuggestions(true);
   };
 
@@ -318,6 +417,7 @@ export default function DailyInput({ onOpenMedicalRecord }: DailyInputProps) {
     setSelectedWbp(w);
     setNamaInput(w.nama);
     setShowSuggestions(false);
+    setActiveSuggestionIdx(0);
     // Autofill Room with current room
     setKamar(w.kamar || w.kamar_sidb || '');
     // Focus to complaint
@@ -326,49 +426,60 @@ export default function DailyInput({ onOpenMedicalRecord }: DailyInputProps) {
     }, 100);
   };
 
-  // Pre-save validations (memoized)
+  // Pre-save validations (O(1) lookup via visitCheckIndex instead of scanning all visits per keystroke)
   const isDuplicateWarning = useMemo(() => {
     if (!selectedWbp && !namaInput.trim()) return false;
-    const cleanName = namaInput.trim().toLowerCase();
-    return allKunjungan.some(
-      (k) =>
-        k.tanggal === tanggal &&
-        k.id !== editingVisitId &&
-        ((selectedWbp && k.wbp_id === selectedWbp.id) || k.nama.trim().toLowerCase() === cleanName)
-    );
-  }, [allKunjungan, tanggal, editingVisitId, selectedWbp, namaInput]);
+    const cleanName = normalizeSearchText(namaInput);
+    const idCandidates = selectedWbp ? visitCheckIndex.byWbpId.get(selectedWbp.id) || [] : [];
+    for (let i = 0; i < idCandidates.length; i++) {
+      if (idCandidates[i].tanggal === tanggal && idCandidates[i].id !== editingVisitId) {
+        return true;
+      }
+    }
+    const nameCandidates = cleanName ? visitCheckIndex.byCleanName.get(cleanName) || [] : [];
+    for (let i = 0; i < nameCandidates.length; i++) {
+      if (nameCandidates[i].tanggal === tanggal && nameCandidates[i].id !== editingVisitId) {
+        return true;
+      }
+    }
+    return false;
+  }, [visitCheckIndex, tanggal, editingVisitId, selectedWbp, namaInput]);
 
   const frequentWarning = useMemo(() => {
-    const cleanName = namaInput.trim().toLowerCase();
-    const patient = selectedWbp || wbpList.find((w) => w.nama.trim().toLowerCase() === cleanName);
+    const cleanName = normalizeSearchText(namaInput);
+    const patient = selectedWbp || (cleanName ? wbpByNormName.get(cleanName) : undefined);
     if (!patient) return null;
-    const patientCleanName = patient.nama.trim().toLowerCase();
+    const patientCleanName = normalizeSearchText(patient.nama);
     const targetDate = parseDate(tanggal) || getWitaTodayDate();
     const targetMs = targetDate.getTime();
     const limitDays = pengaturan.periode_sering_hari || 7;
     const limitCount = pengaturan.batas_sering_berobat_kali || 7;
     const windowStart = targetMs - limitDays * 24 * 60 * 60 * 1000;
 
+    const seenVisitIds = new Set<string>();
+    const idCandidates = visitCheckIndex.byWbpId.get(patient.id) || [];
+    const nameCandidates = patientCleanName ? visitCheckIndex.byCleanName.get(patientCleanName) || [] : [];
+
     let count = 0;
-    for (let i = 0; i < allKunjungan.length; i++) {
-      const k = allKunjungan[i];
-      if (k.id === editingVisitId) continue;
-      const isSame =
-        (k.wbp_id && k.wbp_id === patient.id) || k.nama.trim().toLowerCase() === patientCleanName;
-      if (!isSame) continue;
-      const kDate = parseDate(k.tanggal);
-      if (!kDate) continue;
-      const t = kDate.getTime();
-      if (t >= windowStart && t <= targetMs) {
-        count += 1;
+    const checkCandidateList = (list: { id: string; tanggal: string; timeMs: number }[]) => {
+      for (let i = 0; i < list.length; i++) {
+        const entry = list[i];
+        if (entry.id === editingVisitId || seenVisitIds.has(entry.id)) continue;
+        seenVisitIds.add(entry.id);
+        if (entry.timeMs >= windowStart && entry.timeMs <= targetMs) {
+          count += 1;
+        }
       }
-    }
+    };
+
+    checkCandidateList(idCandidates);
+    checkCandidateList(nameCandidates);
 
     if (count >= limitCount) {
       return { count, days: limitDays };
     }
     return null;
-  }, [allKunjungan, wbpList, tanggal, editingVisitId, selectedWbp, namaInput, pengaturan]);
+  }, [visitCheckIndex, wbpByNormName, tanggal, editingVisitId, selectedWbp, namaInput, pengaturan]);
 
   // Check if any selected complaint is Contagious (Menular)
   const contagiousAlert = useMemo(() => {
@@ -382,20 +493,6 @@ export default function DailyInput({ onOpenMedicalRecord }: DailyInputProps) {
     });
     return contagiousFound.length > 0 ? contagiousFound : null;
   }, [keluhan1, keluhan2, keluhan3, storeVersion]);
-
-  const obatSuggestions = useMemo(() => {
-    if (!showObatDropdown) return [];
-    const q = obatSearch.trim().toLowerCase();
-    if (!q) return activeObatList.slice(0, 12);
-    return activeObatList
-      .filter(
-        (o) =>
-          o.nama.toLowerCase().includes(q) ||
-          o.kekuatan.toLowerCase().includes(q) ||
-          o.satuan_terkecil.toLowerCase().includes(q)
-      )
-      .slice(0, 12);
-  }, [showObatDropdown, obatSearch, activeObatList]);
 
   // Handle Quick Chips
   const handleQuickChip = (chip: string) => {
@@ -411,7 +508,7 @@ export default function DailyInput({ onOpenMedicalRecord }: DailyInputProps) {
   };
 
   // Submit visit
-  const handleSaveVisit = (e: React.FormEvent) => {
+  const handleSaveVisit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!namaInput.trim()) {
       showToast('Nama pasien wajib diisi.', 'warning');
@@ -424,17 +521,60 @@ export default function DailyInput({ onOpenMedicalRecord }: DailyInputProps) {
       return;
     }
 
+    const validResep = resepItems.filter((r) => r.obat_id && Number(r.jumlah_diberikan) > 0);
+    const missingSpuitObat = findMissingSpuitInResep(validResep, masterObatMap);
+    if (missingSpuitObat) {
+      showToast('Obat injeksi wajib disertai Spuit yang tersedia. Silakan pilih Spuit terlebih dahulu.', 'warning');
+      resepPickerRef.current?.openInjectionModal(missingSpuitObat, true);
+      return;
+    }
+
+    if (editingVisitId && editingVisitObservasi && !masukObservasi) {
+      const obsLogsCount = store.getObservasiLogsByObservasiId(editingVisitObservasi.id).length;
+      const confirmedUnlink = await confirmDialog({
+        title: 'Hapus Sesi Observasi Terkait?',
+        message: `Centang Masuk Observasi dilepas untuk kunjungan ${namaInput.trim()}. Jika disimpan, sesi observasi (${getObservasiStatusLabel(editingVisitObservasi)})${obsLogsCount > 0 ? ` beserta ${obsLogsCount} catatan pemantauan & pemakaian obatnya` : ''} akan dihapus dan seluruh stok obat terkait akan dikembalikan. Lanjutkan simpan perubahan?`,
+        confirmLabel: 'Ya, Simpan & Hapus Observasi',
+        tone: 'danger',
+      });
+      if (!confirmedUnlink) {
+        return;
+      }
+    }
+
     setSaveStatus('saving');
 
     const wbpIdToSave = selectedWbp ? selectedWbp.id : '';
-    const validResep = resepItems.filter((r) => r.obat_id && Number(r.jumlah_diberikan) > 0);
     const finalTerapi = terapi.trim() || formatResepSummary(validResep);
+    const patientNamaFinal = selectedWbp ? selectedWbp.nama : namaInput.trim();
+    const resolvedK1 = store.resolveComplaint(keluhan1.trim());
+    const diagnosaAwal =
+      resolvedK1.penyakit && resolvedK1.penyakit !== 'CEK REFERENSI' ? resolvedK1.penyakit : '';
+
+    const buildObservasiInitialLog = () => {
+      const candidate = {
+        tekanan_darah: obsTd.trim() || undefined,
+        suhu: obsSuhu.trim() || undefined,
+        nadi: obsNadi.trim() || undefined,
+        pernapasan: obsRr.trim() || undefined,
+        spo2: obsSpo2.trim() || undefined,
+        keluhan: [keluhan1, keluhan2, keluhan3]
+          .map((s) => s.trim())
+          .filter(Boolean)
+          .join(', '),
+        perkembangan: obsCatatanAwal.trim() || undefined,
+      };
+      const hasVitalsOrNote =
+        Boolean(obsTd.trim() || obsSuhu.trim() || obsNadi.trim() || obsRr.trim() || obsSpo2.trim() || obsCatatanAwal.trim());
+      return hasVitalsOrNote && hasObservasiLogContent(candidate) ? candidate : undefined;
+    };
 
     if (editingVisitId) {
       const updated = store.updateKunjungan(editingVisitId, {
         tanggal,
         wbp_id: wbpIdToSave,
-        nama: selectedWbp ? selectedWbp.nama : namaInput.trim(),
+        nama: patientNamaFinal,
+        nik: selectedWbp ? (selectedWbp.nik || '') : '',
         keluhan1: keluhan1.trim(),
         keluhan2: keluhan2.trim(),
         keluhan3: keluhan3.trim(),
@@ -443,18 +583,48 @@ export default function DailyInput({ onOpenMedicalRecord }: DailyInputProps) {
       });
       if (updated) {
         store.saveResepForKunjungan(editingVisitId, validResep);
-        setToastMessage(`Kunjungan pasien ${namaInput} berhasil diperbarui.`);
+        let obsStartedMsg = '';
+        if (editingVisitObservasi && !masukObservasi) {
+          store.deleteObservasi(editingVisitObservasi.id);
+          obsStartedMsg = ' Sesi observasi terkait dihapus dan stok obat dipulihkan.';
+        } else if (masukObservasi && !otherActiveObservasi && !editingVisitObservasi) {
+          try {
+            store.startObservasi(
+              {
+                wbp_id: wbpIdToSave || undefined,
+                kunjungan_id: editingVisitId,
+                nama: patientNamaFinal,
+                nik: selectedWbp?.nik || updated.nik,
+                kamar: kamar.trim(),
+                tanggal_mulai: tanggal,
+                jam_mulai: updated.jam_kunjungan,
+                alasan_observasi: obsAlasan.trim() || diagnosaAwal || keluhan1.trim(),
+                diagnosa_awal: diagnosaAwal,
+              },
+              buildObservasiInitialLog()
+            );
+            obsStartedMsg = ' Pasien dimasukkan ke Ruang Observasi.';
+          } catch (obsErr: any) {
+            showToast(obsErr?.message || 'Gagal memulai observasi pasien.', 'warning');
+          }
+        }
+        setToastMessage(`Kunjungan pasien ${namaInput} berhasil diperbarui.${obsStartedMsg}`);
         setEditingVisitId(null);
       }
     } else {
+      const liveWbpForRoom = selectedWbp ? store.getWbpById(selectedWbp.id) || selectedWbp : null;
+      const roomSnapshot = liveWbpForRoom
+        ? String(liveWbpForRoom.kamar || liveWbpForRoom.kamar_sidb || '').trim()
+        : '';
+
       const saved = store.addKunjungan({
         tanggal,
         wbp_id: wbpIdToSave,
-        nama: selectedWbp ? selectedWbp.nama : namaInput.trim(),
+        nama: patientNamaFinal,
         keluhan1: keluhan1.trim(),
         keluhan2: keluhan2.trim(),
         keluhan3: keluhan3.trim(),
-        kamar: kamar.trim(),
+        kamar: roomSnapshot,
         terapi: finalTerapi,
       });
 
@@ -462,8 +632,71 @@ export default function DailyInput({ onOpenMedicalRecord }: DailyInputProps) {
         store.saveResepForKunjungan(saved.id, validResep);
       }
 
+      let obsStartedMsg = '';
+      if (masukObservasi) {
+        if (existingActiveObservasi) {
+          showToast(
+            `Pasien ${patientNamaFinal} sudah aktif di Ruang Observasi (${existingActiveObservasi.alasan_observasi}).`,
+            'warning'
+          );
+        } else {
+          try {
+            store.startObservasi(
+              {
+                wbp_id: wbpIdToSave || undefined,
+                kunjungan_id: saved.id,
+                nama: saved.nama,
+                nik: selectedWbp?.nik || saved.nik,
+                kamar: roomSnapshot,
+                tanggal_mulai: tanggal,
+                jam_mulai: saved.jam_kunjungan,
+                alasan_observasi: obsAlasan.trim() || diagnosaAwal || keluhan1.trim(),
+                diagnosa_awal: diagnosaAwal,
+              },
+              buildObservasiInitialLog()
+            );
+            obsStartedMsg = ' · Masuk Ruang Observasi';
+          } catch (obsErr: any) {
+            showToast(obsErr?.message || 'Gagal memulai observasi pasien.', 'warning');
+          }
+        }
+      }
+
       setUndoItem({ id: saved.id, action: 'save' });
-      setToastMessage(`Kunjungan ${saved.nama} tersimpan.`);
+      const savedJam = formatJamWita(saved.jam_kunjungan);
+      setToastMessage(
+        savedJam
+          ? `Kunjungan ${saved.nama} tersimpan (${savedJam})${obsStartedMsg}.`
+          : `Kunjungan ${saved.nama} tersimpan${obsStartedMsg}.`
+      );
+    }
+
+    if (validResep.length > 0) {
+      const lowAlerts: string[] = [];
+      for (const item of validResep) {
+        if (item.potong_stok === false) continue;
+        const latestObat = store.getMasterObatById(item.obat_id);
+        if (!latestObat) continue;
+        const sisa = latestObat.stok_saat_ini ?? 0;
+        const min = latestObat.stok_minimum ?? 10;
+        const sisaText =
+          (latestObat.isi_per_vial_ml ?? 0) > 0
+            ? formatVialDanMl(sisa, latestObat.isi_per_vial_ml!, latestObat.satuan_terkecil)
+            : `${formatDecimalId(sisa, 2)} ${latestObat.satuan_terkecil}`;
+        if (sisa <= 0) {
+          lowAlerts.push(`${latestObat.nama} (habis/minus: ${sisaText})`);
+        } else if (sisa <= min) {
+          lowAlerts.push(`${latestObat.nama} (sisa ${sisaText})`);
+        }
+      }
+      if (lowAlerts.length > 0) {
+        showToast(
+          `Peringatan stok menipis/habis setelah resep: ${lowAlerts.slice(0, 3).join(', ')}${
+            lowAlerts.length > 3 ? ` (+${lowAlerts.length - 3} lainnya)` : ''
+          }`,
+          'warning'
+        );
+      }
     }
 
     // Reset Form & Return focus to name
@@ -476,9 +709,17 @@ export default function DailyInput({ onOpenMedicalRecord }: DailyInputProps) {
     setTerapi('');
     setTerapiManualTouched(false);
     setResepItems([]);
-    setObatSearch('');
+    setMasukObservasi(false);
+    setObsAlasan('');
+    setObsTd('');
+    setObsSuhu('');
+    setObsNadi('');
+    setObsRr('');
+    setObsSpo2('');
+    setObsCatatanAwal('');
     setSaveStatus('saved');
     reloadData();
+    onRefreshData?.();
 
     setTimeout(() => {
       namaInputRef.current?.focus();
@@ -501,26 +742,51 @@ export default function DailyInput({ onOpenMedicalRecord }: DailyInputProps) {
     setResepItems(existingResep);
     const generated = formatResepSummary(existingResep);
     setTerapiManualTouched(Boolean(visit.terapi && visit.terapi.trim() !== generated.trim()));
+    const linkedObs = observasiByKunjunganId.get(visit.id) || store.getObservasiByKunjunganId(visit.id, false);
+    setMasukObservasi(Boolean(linkedObs));
+    setObsAlasan(linkedObs?.alasan_observasi || '');
+    setObsTd('');
+    setObsSuhu('');
+    setObsNadi('');
+    setObsRr('');
+    setObsSpo2('');
+    setObsCatatanAwal('');
     window.scrollTo({ top: 0, behavior: 'smooth' });
     namaInputRef.current?.focus();
   };
 
   const handleDeleteVisit = async (visit: CalculatedKunjungan) => {
+    const linkedObs = observasiByKunjunganId.get(visit.id) || store.getObservasiByKunjunganId(visit.id, false);
+    const visitResep = resepByKunjunganId.get(visit.id) || [];
+    const obsLogsCount = linkedObs ? store.getObservasiLogsByObservasiId(linkedObs.id).length : 0;
+
+    let message = `Hapus kunjungan pasien ${visit.nama} pada tanggal ${visit.tanggal}? Data masih dapat dipulihkan dari Kotak Sampah.`;
+    if (linkedObs) {
+      message = `Hapus kunjungan pasien ${visit.nama} (${visit.tanggal})? Kunjungan ini terhubung dengan sesi Observasi (${getObservasiStatusLabel(linkedObs)})${obsLogsCount > 0 ? ` dengan ${obsLogsCount} catatan pemantauan` : ''}. Jika dihapus, sesi observasi ikut terhapus (dipindah ke Kotak Sampah) dan seluruh pemakaian obat di kunjungan maupun observasi akan dipulihkan stoknya otomatis.`;
+    } else if (visitResep.length > 0) {
+      message = `Hapus kunjungan pasien ${visit.nama} pada tanggal ${visit.tanggal}? Pemakaian ${visitResep.length} item obat pada resep ini akan dikembalikan ke stok gudang otomatis (masih dapat dipulihkan dari Kotak Sampah).`;
+    }
+
     const ok = await confirmDialog({
-      title: 'Hapus Kunjungan Pasien',
-      message: `Hapus kunjungan pasien ${visit.nama} pada tanggal ${visit.tanggal}? Data masih dapat dipulihkan dari Kotak Sampah.`,
-      confirmLabel: 'Hapus',
+      title: linkedObs ? 'Hapus Kunjungan & Sesi Observasi' : 'Hapus Kunjungan Pasien',
+      message,
+      confirmLabel: linkedObs ? 'Hapus Kunjungan & Observasi' : 'Hapus',
       tone: 'danger',
     });
     if (ok) {
       store.softDeleteKunjungan(visit.id);
       setUndoItem({ id: visit.id, action: 'delete' });
-      setToastMessage(`Kunjungan ${visit.nama} dihapus.`);
+      setToastMessage(
+        linkedObs
+          ? `Kunjungan & sesi observasi ${visit.nama} dihapus (stok obat dipulihkan).`
+          : `Kunjungan ${visit.nama} dihapus.`
+      );
       reloadData();
+      onRefreshData?.();
     }
   };
 
-  const handleUndo = () => {
+  const handleUndo = async () => {
     if (!undoItem) return;
     if (undoItem.action === 'save') {
       store.permanentDeleteKunjungan(undoItem.id);
@@ -528,9 +794,18 @@ export default function DailyInput({ onOpenMedicalRecord }: DailyInputProps) {
     } else if (undoItem.action === 'delete') {
       store.restoreKunjungan(undoItem.id);
       setToastMessage('Kunjungan berhasil dipulihkan kembali.');
+    } else if (undoItem.action === 'pakai_klinik') {
+      try {
+        await store.batalStokMasuk(undoItem.id);
+        setToastMessage('Pemakaian 1 kemasan di klinik dibatalkan, saldo stok dikembalikan.');
+      } catch (err: any) {
+        showToast(err?.message || 'Gagal membatalkan pemakaian kemasan klinik.', 'error');
+        return;
+      }
     }
     setUndoItem(null);
     reloadData();
+    onRefreshData?.();
   };
 
   // Open inline modal to add complaint to referensi
@@ -596,6 +871,19 @@ export default function DailyInput({ onOpenMedicalRecord }: DailyInputProps) {
 
   return (
     <div className="space-y-6">
+      <PageHeader
+        eyebrow="Pelayanan Klinis"
+        title="Input Harian Pelayanan Medis"
+        description="Catat kunjungan pasien, keluhan dengan pemetaan ICD-10 otomatis, serta resep obat harian."
+        meta={
+          <>
+            <span>Tanggal aktif {tanggal}</span>
+            <span> · </span>
+            <span className="font-mono">{tableSummaryCounts.total} kunjungan tercatat</span>
+          </>
+        }
+      />
+
       {/* Toast Notification with Undo */}
       {toastMessage && (
         <div className="fixed top-20 right-4 z-50 bg-slate-900 text-white px-4 py-3 rounded-lg shadow-xl border border-slate-700 flex items-center gap-3 animate-in fade-in duration-200">
@@ -604,7 +892,7 @@ export default function DailyInput({ onOpenMedicalRecord }: DailyInputProps) {
           {undoItem && (
             <button
               type="button"
-              onClick={handleUndo}
+              onClick={() => void handleUndo()}
               className="ml-2 px-2 py-1 bg-teal-600 hover:bg-teal-500 text-white text-[11px] font-semibold rounded flex items-center gap-1 transition-colors"
             >
               <RotateCcw className="w-3 h-3" />
@@ -625,17 +913,17 @@ export default function DailyInput({ onOpenMedicalRecord }: DailyInputProps) {
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
         {/* Left Column: Form & Quick Chips */}
         <div className="lg:col-span-7 xl:col-span-8 space-y-4">
-          <div className="bg-white dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-800 p-5 shadow-xs">
-            <div className="flex items-center justify-between pb-3 mb-4 border-b border-slate-100 dark:border-slate-800">
+          <div className="bg-white dark:bg-slate-900 rounded-xl border border-slate-200/90 dark:border-slate-800 p-5 sm:p-6">
+            <div className="flex flex-wrap items-center justify-between gap-2 pb-4 mb-5 border-b border-slate-100 dark:border-slate-800">
               <div className="flex items-center gap-2">
-                <Stethoscope className="w-5 h-5 text-teal-700 dark:text-teal-400" />
-                <h2 className="text-sm font-bold text-slate-900 dark:text-white">
-                  {editingVisitId ? 'Ubah Data Kunjungan' : 'Form Input Kunjungan Harian Pasien'}
+                <Stethoscope className="w-4 h-4 text-teal-700 dark:text-teal-400" />
+                <h2 className="text-sm font-bold text-slate-900 dark:text-white tracking-tight">
+                  {editingVisitId ? 'Ubah Data Kunjungan Pasien' : '1. Identitas Pasien & Tanggal Layanan'}
                 </h2>
               </div>
-              <div className="flex items-center gap-2 text-xs text-slate-500 dark:text-slate-400">
-                <span>Tekan Tab / Enter untuk berpindah & simpan</span>
-              </div>
+              <span className="text-[11px] text-slate-500 dark:text-slate-400">
+                Gunakan Tab / Enter untuk navigasi cepat
+              </span>
             </div>
 
             {/* LIVE PRE-SAVE WARNINGS */}
@@ -671,7 +959,7 @@ export default function DailyInput({ onOpenMedicalRecord }: DailyInputProps) {
             </div>
 
             {/* Form */}
-            <form onSubmit={handleSaveVisit} className="space-y-4">
+            <form onSubmit={(e) => { void handleSaveVisit(e); }} className="space-y-4">
               <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
                 {/* Tanggal */}
                 <div>
@@ -707,39 +995,75 @@ export default function DailyInput({ onOpenMedicalRecord }: DailyInputProps) {
                       required
                       value={namaInput}
                       onChange={(e) => handleNamaChange(e.target.value)}
-                      onFocus={() => namaInput.trim() && setShowSuggestions(true)}
-                      placeholder="Ketik nama atau 4 digit NIK..."
-                      className="w-full pl-9 pr-3 py-2 text-xs bg-slate-50 dark:bg-slate-800 border border-slate-300 dark:border-slate-700 rounded-lg text-slate-900 dark:text-white placeholder-slate-400 focus:outline-none focus:ring-2 focus:ring-teal-600 font-medium"
+                      onFocus={() => namaInput.trim() && !selectedWbp && setShowSuggestions(true)}
+                      onBlur={() => setTimeout(() => setShowSuggestions(false), 180)}
+                      onKeyDown={(e) => {
+                        if (!showSuggestions || searchSuggestions.length === 0) return;
+                        if (e.key === 'ArrowDown') {
+                          e.preventDefault();
+                          setActiveSuggestionIdx((prev) => (prev + 1) % searchSuggestions.length);
+                        } else if (e.key === 'ArrowUp') {
+                          e.preventDefault();
+                          setActiveSuggestionIdx((prev) =>
+                            prev <= 0 ? searchSuggestions.length - 1 : prev - 1
+                          );
+                        } else if (e.key === 'Enter' && !selectedWbp) {
+                          const target = searchSuggestions[activeSuggestionIdx] || searchSuggestions[0];
+                          if (target) {
+                            e.preventDefault();
+                            handleSelectWbp(target);
+                          }
+                        } else if (e.key === 'Escape') {
+                          setShowSuggestions(false);
+                        }
+                      }}
+                      placeholder="Ketik nama, NIK, No. Reg, atau kamar..."
+                      className="w-full pl-9 pr-8 py-2 text-xs bg-slate-50 dark:bg-slate-800 border border-slate-300 dark:border-slate-700 rounded-lg text-slate-900 dark:text-white placeholder-slate-400 focus:outline-none focus:ring-2 focus:ring-teal-600 font-medium"
                     />
+                    {namaInput && (
+                      <button
+                        type="button"
+                        onClick={() => handleNamaChange('')}
+                        title="Bersihkan nama pasien"
+                        className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-600 dark:hover:text-slate-200"
+                      >
+                        <X className="w-3.5 h-3.5" />
+                      </button>
+                    )}
                   </div>
 
                   {/* Suggestions dropdown */}
-                  {showSuggestions && searchSuggestions.length > 0 && (
-                    <div className="absolute left-0 right-0 top-full mt-1 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-lg shadow-xl py-1 z-30 max-h-56 overflow-y-auto">
-                      {searchSuggestions.map((w) => {
+                  {showSuggestions && namaInput.trim() && searchSuggestions.length > 0 && (
+                    <div className="absolute left-0 right-0 top-full mt-1 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-lg shadow-xl py-1 z-30 max-h-64 overflow-y-auto">
+                      {searchSuggestions.map((w, idx) => {
                         const last4Nik = w.nik ? w.nik.slice(-4) : '----';
+                        const isActive = idx === activeSuggestionIdx;
                         return (
                           <button
                             key={w.id}
                             type="button"
-                            onClick={() => handleSelectWbp(w)}
-                            className="w-full text-left px-3 py-2 text-xs hover:bg-slate-100 dark:hover:bg-slate-800 flex items-center justify-between transition-colors border-b last:border-0 border-slate-100 dark:border-slate-800"
+                            onMouseDown={(e) => {
+                              e.preventDefault();
+                              handleSelectWbp(w);
+                            }}
+                            onMouseEnter={() => setActiveSuggestionIdx(idx)}
+                            className={`w-full text-left px-3 py-2 text-xs flex items-center justify-between transition-colors border-b last:border-0 border-slate-100 dark:border-slate-800 ${
+                              isActive
+                                ? 'bg-teal-50/90 dark:bg-teal-950/50'
+                                : 'hover:bg-slate-100 dark:hover:bg-slate-800'
+                            }`}
                           >
-                            <div>
-                              <div className="font-bold text-slate-900 dark:text-white">{w.nama}</div>
-                              <div className="text-[11px] text-slate-500 dark:text-slate-400">
+                            <div className="min-w-0 pr-2">
+                              <div className="font-bold text-slate-900 dark:text-white truncate">{w.nama}</div>
+                              <div className="text-[11px] text-slate-500 dark:text-slate-400 truncate">
                                 NIK: ...{last4Nik} · {w.blok} (Kamar {w.kamar})
+                                {w.no_reg_instansi ? ` · ${w.no_reg_instansi}` : ''}
                               </div>
                             </div>
                             <span
-                              className="px-2 py-0.5 text-[10px] font-semibold rounded"
+                              className="px-2 py-0.5 text-[10px] font-semibold rounded shrink-0"
                               style={{
-                                backgroundColor:
-                                  w.batch_bpjs === 'Juli' ? '#FFFF99' :
-                                  w.batch_bpjs === 'Agustus' ? '#9FC5E8' :
-                                  w.batch_bpjs === 'September' ? '#B6D7A8' :
-                                  w.batch_bpjs === 'Oktober' ? '#FFB3DA' :
-                                  w.batch_bpjs === 'November' ? '#F9CB9C' : '#E2E8F0',
+                                backgroundColor: getBatchBadgeColor(w.batch_bpjs, pengaturan.batches, '#E2E8F0'),
                                 color: '#1E293B',
                               }}
                             >
@@ -750,22 +1074,29 @@ export default function DailyInput({ onOpenMedicalRecord }: DailyInputProps) {
                       })}
                     </div>
                   )}
+
+                  {showSuggestions && namaInput.trim() && !selectedWbp && searchSuggestions.length === 0 && (
+                    <div className="absolute left-0 right-0 top-full mt-1 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-lg shadow-xl px-3 py-2.5 z-30 text-[11px] text-slate-500 dark:text-slate-400">
+                      Nama tidak ditemukan di direktori WBP — dapat langsung disimpan sebagai pasien manual.
+                    </div>
+                  )}
                 </div>
               </div>
 
               {/* Keluhan Section Header with Optional Quick Helper */}
-              <div>
+              <div className="pt-4 border-t border-slate-100 dark:border-slate-800">
                 <div className="flex items-center justify-between mb-2">
-                  <label className="text-xs font-bold text-slate-800 dark:text-slate-200 uppercase tracking-tight flex items-center gap-1.5">
-                    <Stethoscope className="w-3.5 h-3.5 text-teal-600" />
-                    <span>Keluhan Utama Pasien (1-3 Keluhan)</span>
+                  <label className="text-xs font-semibold text-slate-800 dark:text-slate-200 flex items-center gap-1.5">
+                    <Stethoscope className="w-3.5 h-3.5 text-teal-600 dark:text-teal-400" />
+                    <span>2. Keluhan &amp; Pemetaan ICD-10 (1–3 Keluhan)</span>
                   </label>
                   <button
                     type="button"
                     onClick={() => setShowQuickChips(!showQuickChips)}
-                    className="text-[11px] font-semibold text-teal-700 dark:text-teal-400 hover:text-teal-800 flex items-center gap-1 px-2 py-0.5 rounded border border-teal-200 dark:border-teal-800/60 bg-teal-50/50 dark:bg-teal-950/30 transition-colors"
+                    className="text-[11px] font-semibold text-teal-700 dark:text-teal-400 hover:text-teal-800 inline-flex items-center gap-1 px-2.5 py-1 rounded-md border border-teal-200 dark:border-teal-800/60 bg-teal-50/50 dark:bg-teal-950/30 transition-colors"
                   >
-                    <span>⚡ {showQuickChips ? 'Tutup Pilihan Cepat' : 'Pilihan Cepat Populer'}</span>
+                    <Zap className="w-3 h-3" />
+                    <span>{showQuickChips ? 'Tutup Pilihan Cepat' : 'Pilihan Cepat Populer'}</span>
                   </button>
                 </div>
 
@@ -858,7 +1189,7 @@ export default function DailyInput({ onOpenMedicalRecord }: DailyInputProps) {
                                   : 'bg-slate-100 text-slate-700 dark:bg-slate-800 dark:text-slate-300'
                               }`}
                             >
-                              {r.masuk_penyakit} {r.jenis === 'Menular' ? '⚡' : ''}
+                              {r.masuk_penyakit}{r.jenis === 'Menular' ? ' · Menular' : ''}
                             </span>
                           </button>
                         ))}
@@ -932,7 +1263,7 @@ export default function DailyInput({ onOpenMedicalRecord }: DailyInputProps) {
                                   : 'bg-slate-100 text-slate-700 dark:bg-slate-800 dark:text-slate-300'
                               }`}
                             >
-                              {r.masuk_penyakit} {r.jenis === 'Menular' ? '⚡' : ''}
+                              {r.masuk_penyakit}{r.jenis === 'Menular' ? ' · Menular' : ''}
                             </span>
                           </button>
                         ))}
@@ -1006,7 +1337,7 @@ export default function DailyInput({ onOpenMedicalRecord }: DailyInputProps) {
                                   : 'bg-slate-100 text-slate-700 dark:bg-slate-800 dark:text-slate-300'
                               }`}
                             >
-                              {r.masuk_penyakit} {r.jenis === 'Menular' ? '⚡' : ''}
+                              {r.masuk_penyakit}{r.jenis === 'Menular' ? ' · Menular' : ''}
                             </span>
                           </button>
                         ))}
@@ -1025,43 +1356,12 @@ export default function DailyInput({ onOpenMedicalRecord }: DailyInputProps) {
                 </div>
               </div>
 
-              {/* Kamar & Terapi */}
-              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+              {/* Ringkasan Terapi */}
+              <div className="pt-4 border-t border-slate-100 dark:border-slate-800">
                 <div>
                   <div className="flex items-center justify-between mb-1">
-                    <label className="text-xs font-semibold text-slate-700 dark:text-slate-300">
-                      Kamar Saat Kunjungan
-                    </label>
-                    {kamar.trim() && (
-                      <span className={`text-[10px] font-bold px-1.5 py-0.5 rounded ${
-                        determineBlokByKamar(kamar) === 'Blok Atas'
-                          ? 'bg-amber-100 text-amber-800 dark:bg-amber-950/60 dark:text-amber-300'
-                          : determineBlokByKamar(kamar) === 'Blok Bawah'
-                          ? 'bg-teal-100 text-teal-800 dark:bg-teal-950/60 dark:text-teal-300'
-                          : 'bg-slate-100 text-slate-600 dark:bg-slate-800 dark:text-slate-400'
-                      }`}>
-                        {determineBlokByKamar(kamar) || 'Tanpa Blok'}
-                      </span>
-                    )}
-                  </div>
-                  <input
-                    type="text"
-                    value={kamar}
-                    onChange={(e) => setKamar(e.target.value)}
-                    placeholder="Contoh: 1, 14, LANSIA, TAMPING"
-                    className="w-full px-3 py-2 text-xs bg-slate-50 dark:bg-slate-800 border border-slate-300 dark:border-slate-700 rounded-lg text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-teal-600"
-                  />
-                  <span className="text-[10px] text-slate-500 dark:text-slate-400 mt-1 block">
-                    {kamar.trim()
-                      ? `Otomatis memperbarui Kamar & ${determineBlokByKamar(kamar) || 'Blok kosong'}`
-                      : 'Otomatis: Blok Atas (Tamping, 8-14), Blok Bawah (Lansia, 1-7, Max)'}
-                  </span>
-                </div>
-
-                <div className="sm:col-span-2">
-                  <div className="flex items-center justify-between mb-1">
                     <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300">
-                      Ringkasan Terapi & Tindakan (Otomatis / Catatan Tambahan)
+                      Ringkasan Terapi &amp; Tindakan (Otomatis / Catatan Tambahan)
                     </label>
                     {resepItems.length > 0 && terapiManualTouched && (
                       <button
@@ -1092,190 +1392,195 @@ export default function DailyInput({ onOpenMedicalRecord }: DailyInputProps) {
               </div>
 
               {/* RESEP OBAT TERSTRUKTUR (DARI MASTER OBAT) */}
-              <div className="rounded-xl border border-teal-200/80 dark:border-teal-900/60 bg-teal-50/40 dark:bg-teal-950/20 p-3.5 space-y-3">
-                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
-                  <div className="flex items-center gap-2">
-                    <Pill className="w-4 h-4 text-teal-700 dark:text-teal-400 shrink-0" />
-                    <div>
-                      <h3 className="text-xs font-bold text-slate-900 dark:text-white uppercase tracking-tight">
-                        Pemberian Obat (Dari Master Obat)
-                      </h3>
-                      <p className="text-[11px] text-slate-500 dark:text-slate-400">
-                        Pilih obat untuk menghitung pemakaian obat harian & bulanan otomatis
-                      </p>
-                    </div>
-                  </div>
-                  <span className="text-[11px] font-semibold px-2 py-0.5 rounded bg-white dark:bg-slate-900 border border-teal-200 dark:border-teal-800 text-teal-800 dark:text-teal-300 self-start sm:self-auto">
-                    {resepItems.length} item obat dipilih
-                  </span>
-                </div>
+              <div className="pt-4 border-t border-slate-100 dark:border-slate-800">
+                <ResepObatPicker
+                  ref={resepPickerRef}
+                  value={resepItems}
+                  onChange={(next) => {
+                    setResepItems(next);
+                    syncTerapiFromResep(next);
+                  }}
+                  masterObatList={masterObatList}
+                  tanggal={tanggal}
+                  editingOldQtyByObat={editingOldQtyByObat}
+                  kunjunganId={editingVisitId || ''}
+                  onClinicPackOpened={(mutasiId, obat, sisaStok) => {
+                    setUndoItem({ id: mutasiId, action: 'pakai_klinik' });
+                    setToastMessage(
+                      `1 ${obat.satuan_terkecil} ${obat.nama} ${obat.kekuatan} dicatat dibuka di klinik. Sisa stok: ${sisaStok} ${obat.satuan_terkecil}.`
+                    );
+                  }}
+                  onFeedback={(msg, tone) => {
+                    if (tone === 'warning') {
+                      setToastMessage(msg);
+                    } else {
+                      setUndoItem(null);
+                      setToastMessage(msg);
+                    }
+                  }}
+                />
+              </div>
 
-                {/* Picker Obat: Search + Select */}
-                <div className="grid grid-cols-1 sm:grid-cols-12 gap-2">
-                  <div className="sm:col-span-7 relative">
-                    <Search className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
-                    <input
-                      type="text"
-                      value={obatSearch}
-                      onChange={(e) => {
-                        setObatSearch(e.target.value);
-                        setShowObatDropdown(true);
-                      }}
-                      onFocus={() => setShowObatDropdown(true)}
-                      onBlur={() => setTimeout(() => setShowObatDropdown(false), 180)}
-                      placeholder="Ketik nama obat dari Master Obat (misal: Paracetamol, Amoxicillin)..."
-                      className="w-full pl-8 pr-3 py-2 text-xs bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 rounded-lg text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-teal-600"
-                    />
-
-                    {showObatDropdown && (
-                      <div className="absolute left-0 right-0 top-full mt-1 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-lg shadow-xl py-1 z-40 max-h-52 overflow-y-auto">
-                        {obatSuggestions.map((o) => {
-                          const selected = resepItems.some((r) => r.obat_id === o.id);
-                          return (
-                            <button
-                              key={o.id}
-                              type="button"
-                              disabled={selected}
-                              onMouseDown={(e) => {
-                                e.preventDefault();
-                                handleAddObatToResep(o);
-                              }}
-                              className={`w-full text-left px-3 py-2 text-xs flex items-center justify-between border-b last:border-0 border-slate-100 dark:border-slate-800 transition-colors ${
-                                selected
-                                  ? 'opacity-50 cursor-not-allowed bg-slate-50 dark:bg-slate-800/40'
-                                  : 'hover:bg-teal-50 dark:hover:bg-slate-800'
-                              }`}
-                            >
-                              <div>
-                                <span className="font-bold text-slate-900 dark:text-white">{o.nama}</span>{' '}
-                                <span className="text-teal-700 dark:text-teal-400 font-semibold">{o.kekuatan}</span>
-                              </div>
-                              <span className="text-[10px] text-slate-500 dark:text-slate-400 font-mono">
-                                {selected
-                                  ? 'Sudah dipilih'
-                                  : `${o.satuan_terkecil} · ${o.isi_per_strip && o.isi_per_strip > 1 ? `1 strip = ${o.isi_per_strip} · ` : ''}1 kotak = ${o.isi_per_kotak}`}
-                              </span>
-                            </button>
-                          );
-                        })}
-                        {obatSuggestions.length === 0 && (
-                          <div className="px-3 py-2 text-xs text-slate-400 text-center">
-                            Obat tidak ditemukan di Master Obat aktif.
-                          </div>
-                        )}
+              {/* 4. MASUK OBSERVASI (PEMANTAUAN KLINIS BERKALA) */}
+              <div className="pt-4 border-t border-slate-100 dark:border-slate-800 space-y-3">
+                <div className="rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/30 p-3.5 space-y-3">
+                  <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                    <label className="inline-flex items-start gap-2.5 cursor-pointer select-none">
+                      <input
+                        type="checkbox"
+                        checked={masukObservasi}
+                        disabled={Boolean(otherActiveObservasi)}
+                        onChange={(e) => setMasukObservasi(e.target.checked)}
+                        className="mt-0.5 w-4 h-4 rounded border-slate-300 dark:border-slate-600 text-teal-700 focus:ring-teal-600 disabled:opacity-50"
+                      />
+                      <div>
+                        <span className="text-xs font-semibold text-slate-900 dark:text-white inline-flex items-center gap-1.5">
+                          <Activity className="w-3.5 h-3.5 text-teal-700 dark:text-teal-400" />
+                          <span>Masuk Observasi (Pantau Berkala)</span>
+                        </span>
+                        <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">
+                          Centang bila pasien perlu pemantauan Tanda Vital &amp; perkembangan berkelanjutan di Ruang Observasi.
+                        </p>
                       </div>
-                    )}
+                    </label>
                   </div>
 
-                  {/* Direct Dropdown Selector (convenient on mobile/tablet) */}
-                  <div className="sm:col-span-5">
-                    <select
-                      value=""
-                      onChange={(e) => {
-                        const found = activeObatList.find((o) => o.id === e.target.value);
-                        if (found) handleAddObatToResep(found);
-                      }}
-                      className="w-full px-3 py-2 text-xs bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 rounded-lg text-slate-800 dark:text-slate-200 focus:outline-none focus:ring-2 focus:ring-teal-600"
-                    >
-                      <option value="">+ Pilih Cepat dari Master Obat ({activeObatList.length})</option>
-                      {activeObatList.map((o) => (
-                        <option key={o.id} value={o.id} disabled={resepItems.some((r) => r.obat_id === o.id)}>
-                          {o.nama} {o.kekuatan} ({o.satuan_terkecil})
-                        </option>
-                      ))}
-                    </select>
-                  </div>
-                </div>
+                  {editingVisitObservasi ? (
+                    masukObservasi ? (
+                      <div className="text-xs text-teal-800 dark:text-teal-300 bg-teal-50/80 dark:bg-teal-950/40 border border-teal-200 dark:border-teal-800 rounded-md px-3 py-2">
+                        Kunjungan ini terhubung dengan sesi Observasi (
+                        <strong>{getObservasiStatusLabel(editingVisitObservasi)}</strong>). Kelola catatan TTV &amp; perkembangan di menu{' '}
+                        <strong>Pelayanan Klinis → Ruang Observasi</strong>. Lepas centang jika ingin menghapus sesi observasi terkait saat menyimpan.
+                      </div>
+                    ) : (
+                      <div className="text-xs text-rose-800 dark:text-rose-300 bg-rose-50/80 dark:bg-rose-950/40 border border-rose-200 dark:border-rose-800 rounded-md px-3 py-2 flex items-start gap-2">
+                        <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5 text-rose-600 dark:text-rose-400" />
+                        <span>
+                          Centang Masuk Observasi dilepas. Saat disimpan (setelah konfirmasi), sesi observasi{' '}
+                          <strong>{getObservasiStatusLabel(editingVisitObservasi)}</strong> beserta seluruh catatan TTV dan pemakaian obatnya akan dihapus dan stok obat dikembalikan.
+                        </span>
+                      </div>
+                    )
+                  ) : otherActiveObservasi ? (
+                    <div className="text-xs text-amber-800 dark:text-amber-300 bg-amber-50/80 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-800 rounded-md px-3 py-2 flex items-start gap-2">
+                      <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5 text-amber-600 dark:text-amber-400" />
+                      <span>
+                        Pasien ini sedang berstatus <strong>Aktif Dipantau</strong> di Ruang Observasi sejak{' '}
+                        <span className="font-mono tabular-nums">
+                          {otherActiveObservasi.tanggal_mulai} {otherActiveObservasi.jam_mulai} WITA
+                        </span>{' '}
+                        ({otherActiveObservasi.alasan_observasi}). Catat pemantauan lanjutan di tab{' '}
+                        <strong>Ruang Observasi</strong>.
+                      </span>
+                    </div>
+                  ) : null}
 
-                {/* Selected Medicines List (Default 1, without dosage fields) */}
-                {resepItems.length > 0 && (
-                  <div className="space-y-2">
-                    {resepItems.map((item, idx) => {
-                      const obat = masterObatMap.get(item.obat_id);
-                      const namaObat = item.obat_nama || (obat ? `${obat.nama} ${obat.kekuatan}`.trim() : 'Obat Master');
-                      const satuan = item.satuan_terkecil || obat?.satuan_terkecil || 'tablet';
-                      const isiKotak = item.isi_per_kotak || obat?.isi_per_kotak || 1;
-                      const isiStrip = item.isi_per_strip ?? obat?.isi_per_strip ?? 0;
-                      const currentQty = Math.max(1, Number(item.jumlah_diberikan) || 1);
+                  {masukObservasi && !otherActiveObservasi && !editingVisitObservasi && (
+                    <div className="pt-2 border-t border-slate-200 dark:border-slate-800 space-y-3">
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                        <div>
+                          <label className="block text-[11px] font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                            Alasan / Indikasi Observasi
+                          </label>
+                          <input
+                            type="text"
+                            value={obsAlasan}
+                            onChange={(e) => setObsAlasan(e.target.value)}
+                            placeholder="Kosongkan untuk pakai diagnosa / keluhan 1"
+                            className="w-full px-3 py-1.5 text-xs bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 rounded-lg text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-teal-600"
+                          />
+                        </div>
+                        <div>
+                          <label className="block text-[11px] font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                            Catatan Awal Pemantauan (Opsional)
+                          </label>
+                          <input
+                            type="text"
+                            value={obsCatatanAwal}
+                            onChange={(e) => setObsCatatanAwal(e.target.value)}
+                            placeholder="Misal: Kondisi lemah, istirahat di bed observasi"
+                            className="w-full px-3 py-1.5 text-xs bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 rounded-lg text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-teal-600"
+                          />
+                        </div>
+                      </div>
 
-                      return (
-                        <div
-                          key={item.id || `${item.obat_id}-${idx}`}
-                          className="p-2.5 sm:p-3 rounded-lg bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 shadow-2xs"
-                        >
-                          <div className="flex flex-wrap items-center gap-1.5 min-w-0">
-                            <span className="w-5 h-5 rounded bg-teal-100 dark:bg-teal-950 text-teal-800 dark:text-teal-300 text-[11px] font-bold flex items-center justify-center shrink-0">
-                              {idx + 1}
-                            </span>
-                            <span className="font-bold text-xs text-slate-900 dark:text-white truncate">
-                              {namaObat}
-                            </span>
-                            <span className="px-1.5 py-0.5 text-[10px] font-medium rounded bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300">
-                              {formatSetaraKotak(currentQty, isiKotak, satuan, isiStrip)}
-                            </span>
+                      <div>
+                        <div className="text-[11px] font-semibold text-slate-600 dark:text-slate-400 mb-1.5">
+                          Tanda Vital Awal (Opsional — dapat dilengkapi berkala di tab Observasi)
+                        </div>
+                        <div className="grid grid-cols-2 sm:grid-cols-5 gap-2">
+                          <div>
+                            <label className="block text-[10px] text-slate-500 dark:text-slate-400 mb-0.5">
+                              TD (mmHg)
+                            </label>
+                            <input
+                              type="text"
+                              value={obsTd}
+                              onChange={(e) => setObsTd(e.target.value)}
+                              placeholder="120/80"
+                              className="w-full px-2.5 py-1.5 text-xs font-mono tabular-nums bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 rounded-md text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-teal-600"
+                            />
                           </div>
-
-                          <div className="flex items-center justify-between sm:justify-end gap-2 shrink-0">
-                            <div className="flex items-center gap-1.5">
-                              <span className="text-[11px] font-semibold text-slate-500 dark:text-slate-400">
-                                Jumlah:
-                              </span>
-                              <div className="flex items-center rounded-lg border border-teal-300 dark:border-teal-800 bg-teal-50/70 dark:bg-teal-950/40 overflow-hidden">
-                                <button
-                                  type="button"
-                                  onClick={() =>
-                                    handleUpdateResepItem(idx, {
-                                      jumlah_diberikan: Math.max(1, currentQty - 1),
-                                    })
-                                  }
-                                  className="px-2 py-1 text-xs font-bold text-teal-800 dark:text-teal-300 hover:bg-teal-100 dark:hover:bg-teal-900/50 transition-colors"
-                                  title="Kurangi jumlah"
-                                >
-                                  -
-                                </button>
-                                <input
-                                  type="number"
-                                  min="1"
-                                  value={currentQty}
-                                  onChange={(e) =>
-                                    handleUpdateResepItem(idx, {
-                                      jumlah_diberikan: Math.max(1, parseInt(e.target.value, 10) || 1),
-                                    })
-                                  }
-                                  className="w-12 px-1 py-1 text-xs text-center font-mono font-bold bg-transparent text-teal-900 dark:text-teal-200 focus:outline-none"
-                                />
-                                <button
-                                  type="button"
-                                  onClick={() =>
-                                    handleUpdateResepItem(idx, {
-                                      jumlah_diberikan: currentQty + 1,
-                                    })
-                                  }
-                                  className="px-2 py-1 text-xs font-bold text-teal-800 dark:text-teal-300 hover:bg-teal-100 dark:hover:bg-teal-900/50 transition-colors"
-                                  title="Tambah jumlah"
-                                >
-                                  +
-                                </button>
-                              </div>
-                              <span className="text-[11px] font-medium text-slate-600 dark:text-slate-300">
-                                {satuan}
-                              </span>
-                            </div>
-
-                            <button
-                              type="button"
-                              onClick={() => handleRemoveResepItem(idx)}
-                              title="Hapus obat ini"
-                              className="p-1.5 text-slate-400 hover:text-rose-600 dark:hover:text-rose-400 rounded shrink-0"
-                            >
-                              <Trash2 className="w-3.5 h-3.5" />
-                            </button>
+                          <div>
+                            <label className="block text-[10px] text-slate-500 dark:text-slate-400 mb-0.5">
+                              Suhu (°C)
+                            </label>
+                            <input
+                              type="text"
+                              inputMode="decimal"
+                              value={obsSuhu}
+                              onChange={(e) => setObsSuhu(e.target.value)}
+                              placeholder="37.5"
+                              className="w-full px-2.5 py-1.5 text-xs font-mono tabular-nums bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 rounded-md text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-teal-600"
+                            />
+                          </div>
+                          <div>
+                            <label className="block text-[10px] text-slate-500 dark:text-slate-400 mb-0.5">
+                              Nadi (x/mnt)
+                            </label>
+                            <input
+                              type="number"
+                              min={20}
+                              max={260}
+                              value={obsNadi}
+                              onChange={(e) => setObsNadi(e.target.value)}
+                              placeholder="84"
+                              className="w-full px-2.5 py-1.5 text-xs font-mono tabular-nums bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 rounded-md text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-teal-600"
+                            />
+                          </div>
+                          <div>
+                            <label className="block text-[10px] text-slate-500 dark:text-slate-400 mb-0.5">
+                              RR (x/mnt)
+                            </label>
+                            <input
+                              type="number"
+                              min={5}
+                              max={80}
+                              value={obsRr}
+                              onChange={(e) => setObsRr(e.target.value)}
+                              placeholder="20"
+                              className="w-full px-2.5 py-1.5 text-xs font-mono tabular-nums bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 rounded-md text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-teal-600"
+                            />
+                          </div>
+                          <div>
+                            <label className="block text-[10px] text-slate-500 dark:text-slate-400 mb-0.5">
+                              SpO₂ (%)
+                            </label>
+                            <input
+                              type="number"
+                              min={40}
+                              max={100}
+                              value={obsSpo2}
+                              onChange={(e) => setObsSpo2(e.target.value)}
+                              placeholder="98"
+                              className="w-full px-2.5 py-1.5 text-xs font-mono tabular-nums bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 rounded-md text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-teal-600"
+                            />
                           </div>
                         </div>
-                      );
-                    })}
-                  </div>
-                )}
+                      </div>
+                    </div>
+                  )}
+                </div>
               </div>
 
               {/* Action Buttons */}
@@ -1294,7 +1599,14 @@ export default function DailyInput({ onOpenMedicalRecord }: DailyInputProps) {
                       setTerapi('');
                       setTerapiManualTouched(false);
                       setResepItems([]);
-                      setObatSearch('');
+                      setMasukObservasi(false);
+                      setObsAlasan('');
+                      setObsTd('');
+                      setObsSuhu('');
+                      setObsNadi('');
+                      setObsRr('');
+                      setObsSpo2('');
+                      setObsCatatanAwal('');
                     }}
                     className="px-4 py-2 text-xs font-medium text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 rounded-lg"
                   >
@@ -1317,53 +1629,50 @@ export default function DailyInput({ onOpenMedicalRecord }: DailyInputProps) {
         {/* Right Column: Instant Patient Medical Record Drawer/Panel */}
         <div className="lg:col-span-5 xl:col-span-4">
           <div className="bg-white dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-800 p-5 shadow-xs sticky top-20">
-            {selectedWbp && patientMedicalSummary ? (
+            {selectedWbp && patientMedicalSummary ? (() => {
+              const liveSelectedWbp = store.getWbpById(selectedWbp.id) || selectedWbp;
+              return (
               <div className="space-y-4">
-                <div className="flex items-start justify-between pb-3 border-b border-slate-100 dark:border-slate-800">
-                  <div>
+                <div className="flex items-start justify-between pb-3 border-b border-slate-100 dark:border-slate-800 gap-2">
+                  <div className="min-w-0">
                     <h3 className="font-bold text-sm text-slate-900 dark:text-white">
-                      {selectedWbp.nama}
+                      {liveSelectedWbp.nama}
                     </h3>
                     <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-                      NIK: {selectedWbp.nik || '-'} · Usia {calculateUsia(selectedWbp.tanggal_lahir)} thn
+                      NIK: {liveSelectedWbp.nik || '-'} · Usia {calculateUsia(liveSelectedWbp.tanggal_lahir)} thn
                     </p>
                     <p className="text-xs text-slate-500 dark:text-slate-400">
-                      {selectedWbp.blok} / Kamar {selectedWbp.kamar}
+                      {liveSelectedWbp.blok} / Kamar {liveSelectedWbp.kamar}
                     </p>
                   </div>
                   <span
-                    className="px-2 py-0.5 text-[10px] font-semibold rounded border"
+                    className="px-2 py-0.5 text-[10px] font-semibold rounded border shrink-0"
                     style={{
-                      backgroundColor:
-                        selectedWbp.batch_bpjs === 'Juli' ? '#FFFF99' :
-                        selectedWbp.batch_bpjs === 'Agustus' ? '#9FC5E8' :
-                        selectedWbp.batch_bpjs === 'September' ? '#B6D7A8' :
-                        selectedWbp.batch_bpjs === 'Oktober' ? '#FFB3DA' :
-                        selectedWbp.batch_bpjs === 'November' ? '#F9CB9C' : '#E2E8F0',
+                      backgroundColor: getBatchBadgeColor(liveSelectedWbp.batch_bpjs, pengaturan.batches, '#E2E8F0'),
                       color: '#1E293B',
                     }}
                   >
-                    BPJS: {selectedWbp.batch_bpjs}
+                    BPJS: {liveSelectedWbp.batch_bpjs}
                   </span>
                 </div>
 
                 {/* Quick Clinical Dossier Stats */}
-                <div className="grid grid-cols-3 gap-2 text-center">
-                  <div className="p-2.5 rounded-lg bg-slate-50 dark:bg-slate-800/80 border border-slate-100 dark:border-slate-800">
-                    <div className="text-[10px] text-slate-400 uppercase font-semibold">Total Berobat</div>
-                    <div className="text-base font-bold text-slate-900 dark:text-white mt-0.5 font-mono">
+                <div className="grid grid-cols-3 divide-x divide-slate-200 dark:divide-slate-800 border-y border-slate-100 dark:border-slate-800 py-3 text-center">
+                  <div className="px-2">
+                    <div className="text-[11px] text-slate-500 dark:text-slate-400 font-medium">Total Berobat</div>
+                    <div className="text-base font-bold text-slate-900 dark:text-white mt-0.5 font-mono tabular-nums">
                       {patientMedicalSummary.totalVisits}x
                     </div>
                   </div>
-                  <div className="p-2.5 rounded-lg bg-teal-50 dark:bg-teal-950/40 border border-teal-100 dark:border-teal-900/50">
-                    <div className="text-[10px] text-teal-700 dark:text-teal-400 uppercase font-semibold">Bulan Ini</div>
-                    <div className="text-base font-bold text-teal-800 dark:text-teal-300 mt-0.5 font-mono">
+                  <div className="px-2">
+                    <div className="text-[11px] text-teal-700 dark:text-teal-400 font-medium">Bulan Ini</div>
+                    <div className="text-base font-bold text-teal-700 dark:text-teal-300 mt-0.5 font-mono tabular-nums">
                       {patientMedicalSummary.thisMonthVisitsCount}x
                     </div>
                   </div>
-                  <div className="p-2.5 rounded-lg bg-slate-50 dark:bg-slate-800/80 border border-slate-100 dark:border-slate-800">
-                    <div className="text-[10px] text-slate-400 uppercase font-semibold">Sebelumnya</div>
-                    <div className="text-xs font-bold text-slate-800 dark:text-slate-200 mt-1">
+                  <div className="px-2">
+                    <div className="text-[11px] text-slate-500 dark:text-slate-400 font-medium">Sebelumnya</div>
+                    <div className="text-xs font-semibold text-slate-800 dark:text-slate-200 mt-1">
                       {patientMedicalSummary.previousVisitDaysAgo || 'Baru'}
                     </div>
                   </div>
@@ -1382,33 +1691,45 @@ export default function DailyInput({ onOpenMedicalRecord }: DailyInputProps) {
                   </div>
                 )}
 
+                {existingActiveObservasi && (
+                  <div className="p-2.5 rounded-lg bg-teal-50 dark:bg-teal-950/40 border border-teal-200 dark:border-teal-800/70 text-xs text-teal-900 dark:text-teal-200">
+                    <div className="font-semibold flex items-center gap-1.5 text-[11px]">
+                      <Activity className="w-3.5 h-3.5 text-teal-700 dark:text-teal-400" />
+                      <span>Sedang Aktif Observasi</span>
+                    </div>
+                    <p className="mt-1 text-[11px] text-teal-800 dark:text-teal-300">
+                      Sejak{' '}
+                      <span className="font-mono tabular-nums">
+                        {existingActiveObservasi.tanggal_mulai} {existingActiveObservasi.jam_mulai} WITA
+                      </span>{' '}
+                      · {existingActiveObservasi.alasan_observasi}
+                    </p>
+                  </div>
+                )}
+
                 {/* Sakit Apa Saja Bulan Ini */}
                 <div>
-                  <div className="text-xs font-bold text-slate-900 dark:text-white mb-2">
+                  <div className="text-xs font-semibold text-slate-900 dark:text-white mb-2">
                     Sakit Bulan Ini (Frekuensi)
                   </div>
                   {patientMedicalSummary.sortedIllnesses.length > 0 ? (
-                    <div className="space-y-1.5 max-h-32 overflow-y-auto">
+                    <div className="divide-y divide-slate-100 dark:divide-slate-800 max-h-32 overflow-y-auto">
                       {patientMedicalSummary.sortedIllnesses.map((item) => (
                         <div
                           key={item.penyakit}
-                          className="flex items-center justify-between text-xs px-2.5 py-1.5 rounded bg-slate-50 dark:bg-slate-800/60"
+                          className="flex items-center justify-between text-xs py-1.5"
                         >
-                          <div className="flex items-center gap-1.5">
-                            <span className="font-medium text-slate-800 dark:text-slate-200">
+                          <div className="flex items-center gap-1.5 min-w-0">
+                            <span className="font-medium text-slate-800 dark:text-slate-200 truncate">
                               {item.penyakit}
                             </span>
-                            <span
-                              className={`text-[9px] px-1 py-0.5 rounded font-semibold ${
-                                item.jenis === 'Menular'
-                                  ? 'bg-rose-100 text-rose-700 dark:bg-rose-950 dark:text-rose-300'
-                                  : 'bg-slate-200 text-slate-700 dark:bg-slate-700 dark:text-slate-300'
-                              }`}
-                            >
-                              {item.jenis}
-                            </span>
+                            {item.jenis === 'Menular' && (
+                              <span className="text-[10px] font-semibold text-rose-600 dark:text-rose-400 shrink-0">
+                                · Menular
+                              </span>
+                            )}
                           </div>
-                          <span className="font-mono font-bold text-teal-700 dark:text-teal-400">
+                          <span className="font-mono tabular-nums font-semibold text-teal-700 dark:text-teal-400 shrink-0 ml-2">
                             {item.count}x
                           </span>
                         </div>
@@ -1421,22 +1742,19 @@ export default function DailyInput({ onOpenMedicalRecord }: DailyInputProps) {
 
                 {/* 10 Kedatangan Terakhir */}
                 <div>
-                  <div className="text-xs font-bold text-slate-900 dark:text-white mb-2">
+                  <div className="text-xs font-semibold text-slate-900 dark:text-white mb-1.5">
                     Riwayat 10 Kunjungan Terakhir
                   </div>
-                  <div className="space-y-1.5 max-h-48 overflow-y-auto pr-1">
+                  <div className="divide-y divide-slate-100 dark:divide-slate-800 max-h-48 overflow-y-auto pr-1">
                     {patientMedicalSummary.last10Visits.map((v) => (
-                      <div
-                        key={v.id}
-                        className="p-2 rounded border border-slate-100 dark:border-slate-800 text-xs bg-slate-50/50 dark:bg-slate-800/40"
-                      >
+                      <div key={v.id} className="py-2 text-xs">
                         <div className="flex items-center justify-between text-[11px] text-slate-500">
-                          <span className="font-mono font-semibold text-slate-700 dark:text-slate-300">
-                            {v.tanggal}
+                          <span className="font-mono tabular-nums font-semibold text-slate-700 dark:text-slate-300">
+                            {formatVisitDateTimeLabel(v.tanggal, v.jam_kunjungan)}
                           </span>
                           <span>Kamar {v.kamar || '-'}</span>
                         </div>
-                        <div className="text-xs text-slate-800 dark:text-slate-200 font-medium mt-1">
+                        <div className="text-xs text-slate-800 dark:text-slate-200 font-medium mt-0.5">
                           {[v.keluhan1, v.keluhan2, v.keluhan3].filter(Boolean).join(', ')}
                         </div>
                         {v.terapi && (
@@ -1450,16 +1768,19 @@ export default function DailyInput({ onOpenMedicalRecord }: DailyInputProps) {
                 </div>
 
                 {/* View Full Dossier / Print */}
-                <button
-                  type="button"
-                  onClick={() => onOpenMedicalRecord(selectedWbp)}
-                  className="w-full py-2 px-3 bg-slate-100 hover:bg-slate-200 dark:bg-slate-800 dark:hover:bg-slate-700 text-slate-800 dark:text-slate-200 text-xs font-semibold rounded-lg flex items-center justify-center gap-2 transition-colors"
-                >
-                  <FileText className="w-3.5 h-3.5 text-teal-600" />
-                  <span>Buka Rekam Medis Lengkap & Cetak</span>
-                </button>
+                <div>
+                  <button
+                    type="button"
+                    onClick={() => onOpenMedicalRecord(liveSelectedWbp)}
+                    className="w-full py-2 px-3 bg-slate-100 hover:bg-slate-200 dark:bg-slate-800 dark:hover:bg-slate-700 text-slate-800 dark:text-slate-200 text-xs font-semibold rounded-lg flex items-center justify-center gap-2 transition-colors"
+                  >
+                    <FileText className="w-3.5 h-3.5 text-teal-600 shrink-0" />
+                    <span>Buka Rekam Medis Lengkap & Cetak</span>
+                  </button>
+                </div>
               </div>
-            ) : (
+              );
+            })() : (
               <div className="text-center py-12 text-slate-400">
                 <Stethoscope className="w-10 h-10 mx-auto text-slate-300 dark:text-slate-700 mb-2" />
                 <p className="text-xs font-semibold text-slate-600 dark:text-slate-400">
@@ -1625,7 +1946,7 @@ export default function DailyInput({ onOpenMedicalRecord }: DailyInputProps) {
             <thead>
               <tr className="border-b border-slate-200 dark:border-slate-800 bg-slate-50/80 dark:bg-slate-800/40 text-[11px] font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400">
                 <th className="py-2.5 pl-4 pr-2 w-12 text-center">No</th>
-                <th className="py-2.5 px-3 w-28 whitespace-nowrap">Tanggal</th>
+                <th className="py-2.5 px-3 w-32 whitespace-nowrap">Tanggal &amp; Jam</th>
                 <th className="py-2.5 px-3 min-w-[210px]">Pasien (WBP)</th>
                 <th className="py-2.5 px-3 min-w-[290px]">Keluhan &amp; Diagnosa (ICD-10)</th>
                 <th className="py-2.5 px-3 min-w-[210px]">Terapi &amp; Obat</th>
@@ -1691,7 +2012,12 @@ export default function DailyInput({ onOpenMedicalRecord }: DailyInputProps) {
                       </td>
 
                       <td className="py-3 px-3 font-mono tabular-nums whitespace-nowrap text-slate-600 dark:text-slate-300">
-                        {v.tanggal}
+                        <div className="font-medium text-slate-800 dark:text-slate-200">{v.tanggal}</div>
+                        {formatJamWita(v.jam_kunjungan) && (
+                          <div className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">
+                            {formatJamWita(v.jam_kunjungan)}
+                          </div>
+                        )}
                       </td>
 
                       <td className="py-3 px-3">
@@ -1788,7 +2114,8 @@ export default function DailyInput({ onOpenMedicalRecord }: DailyInputProps) {
                               >
                                 <span className="font-medium">{r.obat_nama || r.nama_obat}</span>
                                 <span className="font-mono tabular-nums text-[11px] font-semibold text-teal-700 dark:text-teal-400 whitespace-nowrap">
-                                  {r.jumlah_diberikan} {r.satuan_terkecil || r.satuan || 'pcs'}
+                                  {formatDecimalId(Number(r.jumlah_diberikan), 2)}{' '}
+                                  {r.satuan_pemberian || r.satuan_terkecil || r.satuan || 'pcs'}
                                 </span>
                               </div>
                             ))}
@@ -1804,26 +2131,48 @@ export default function DailyInput({ onOpenMedicalRecord }: DailyInputProps) {
                       </td>
 
                       <td className="py-3 px-3 whitespace-nowrap">
-                        {v.is_duplicate || v.is_frequent ? (
-                          <div className="space-y-1">
-                            {v.is_duplicate && (
-                              <div className="inline-flex items-center gap-1 text-[11px] font-semibold text-amber-700 dark:text-amber-400">
-                                <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
-                                <span>Duplikat hari sama</span>
-                              </div>
-                            )}
-                            {v.is_frequent && (
-                              <div className="flex items-center gap-1 text-[11px] font-semibold text-violet-700 dark:text-violet-400 tabular-nums">
-                                <Flame className="w-3.5 h-3.5 shrink-0" />
-                                <span>
-                                  Sering ({v.frequent_count}x/{v.frequent_days}hr)
-                                </span>
-                              </div>
-                            )}
-                          </div>
-                        ) : (
-                          <span className="text-xs text-slate-400 dark:text-slate-500">Normal</span>
-                        )}
+                        {(() => {
+                          const linkedObs = observasiByKunjunganId.get(v.id);
+                          const hasAlert =
+                            v.is_duplicate ||
+                            v.is_frequent ||
+                            Boolean(linkedObs);
+                          if (!hasAlert) {
+                            return <span className="text-xs text-slate-400 dark:text-slate-500">Normal</span>;
+                          }
+                          return (
+                            <div className="space-y-1">
+                              {linkedObs && (
+                                <div
+                                  className={`flex items-center gap-1 text-[11px] font-semibold ${
+                                    linkedObs.status === 'aktif'
+                                      ? 'text-teal-700 dark:text-teal-400'
+                                      : linkedObs.hasil_akhir === 'Rujuk'
+                                        ? 'text-rose-600 dark:text-rose-400'
+                                        : 'text-slate-700 dark:text-slate-300'
+                                  }`}
+                                >
+                                  <Activity className="w-3.5 h-3.5 shrink-0" />
+                                  <span>{getObservasiStatusLabel(linkedObs)}</span>
+                                </div>
+                              )}
+                              {v.is_duplicate && (
+                                <div className="inline-flex items-center gap-1 text-[11px] font-semibold text-amber-700 dark:text-amber-400">
+                                  <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
+                                  <span>Duplikat hari sama</span>
+                                </div>
+                              )}
+                              {v.is_frequent && (
+                                <div className="flex items-center gap-1 text-[11px] font-semibold text-violet-700 dark:text-violet-400 tabular-nums">
+                                  <Flame className="w-3.5 h-3.5 shrink-0" />
+                                  <span>
+                                    Sering ({v.frequent_count}x/{v.frequent_days}hr)
+                                  </span>
+                                </div>
+                              )}
+                            </div>
+                          );
+                        })()}
                       </td>
 
                       <td className="py-3 pl-3 pr-4 text-right whitespace-nowrap">
@@ -1944,7 +2293,9 @@ export default function DailyInput({ onOpenMedicalRecord }: DailyInputProps) {
                         )}
                       </div>
                       <div className="text-[11px] text-slate-500 dark:text-slate-400 tabular-nums mt-0.5">
-                        <span className="font-mono">{v.tanggal}</span>
+                        <span className="font-mono">
+                          {formatVisitDateTimeLabel(v.tanggal, v.jam_kunjungan)}
+                        </span>
                         {lokasiText && <span> · {lokasiText}</span>}
                         {v.batch_bpjs && <span> · BPJS {v.batch_bpjs}</span>}
                       </div>
@@ -2012,15 +2363,21 @@ export default function DailyInput({ onOpenMedicalRecord }: DailyInputProps) {
                         <div key={r.id} className="flex items-center justify-between text-slate-700 dark:text-slate-300">
                           <span>{r.obat_nama || r.nama_obat}</span>
                           <span className="font-mono tabular-nums font-semibold text-teal-700 dark:text-teal-400">
-                            {r.jumlah_diberikan} {r.satuan_terkecil || r.satuan || 'pcs'}
+                            {formatDecimalId(Number(r.jumlah_diberikan), 2)}{' '}
+                            {r.satuan_pemberian || r.satuan_terkecil || r.satuan || 'pcs'}
                           </span>
                         </div>
                       ))}
                       {(rowResep.length === 0 ? Boolean(v.terapi?.trim()) : hasCustomTerapiNote) && (
                         <div className="text-slate-500 dark:text-slate-400">Terapi: {v.terapi}</div>
                       )}
-                      {(v.is_duplicate || v.is_frequent || v.status_wbp === 'TIDAK DITEMUKAN') && (
+                      {(v.is_duplicate || v.is_frequent || v.status_wbp === 'TIDAK DITEMUKAN' || observasiByKunjunganId.has(v.id)) && (
                         <div className="flex flex-wrap items-center gap-x-3 gap-y-1 pt-0.5">
+                          {observasiByKunjunganId.get(v.id) && (
+                            <span className="font-semibold text-teal-700 dark:text-teal-400">
+                              Observasi: {getObservasiStatusLabel(observasiByKunjunganId.get(v.id)!)}
+                            </span>
+                          )}
                           {v.is_duplicate && (
                             <span className="font-semibold text-amber-700 dark:text-amber-400">
                               Duplikat hari sama

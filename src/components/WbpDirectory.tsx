@@ -25,11 +25,21 @@ import {
   User,
   Calendar,
   Layers,
+  Table2,
+  List,
 } from 'lucide-react';
+import PageHeader from './ui/PageHeader';
 import { WbpItem } from '../types';
 import { calculateSisaBulan, calculateUsia, determineBlokByKamar, getWitaTodayIso, store, useStoreSync } from '../lib/storage';
 import { exportTableToExcel } from '../lib/excelExport';
+import { getBatchBadgeColor } from '../lib/batchBpjsUtils';
 import { confirmDialog, copyToClipboard, showToast } from '../lib/feedback';
+import { searchWbpList } from '../lib/patientSearch';
+import {
+  combineSentenceDuration,
+  formatSentenceDurationDisplay,
+  parseSentenceDuration,
+} from '../lib/sentenceDurationUtils';
 
 interface WbpDirectoryProps {
   onSelectWbp: (wbp: WbpItem) => void;
@@ -73,25 +83,21 @@ export default function WbpDirectory({ onSelectWbp }: WbpDirectoryProps) {
 
   const batches = store.getPengaturan().batches;
 
-  // Filtered and searched list
+  // Filtered and searched list (ranked via pre-indexed searchWbpList when searchQuery is present)
   const filteredList = useMemo(() => {
-    return wbpList.filter((w) => {
-      const q = searchQuery.toLowerCase().trim();
-      const matchSearch = q
-        ? (w.nama && w.nama.toLowerCase().includes(q)) ||
-          (w.nik && w.nik.includes(q)) ||
-          (w.no_reg_instansi && w.no_reg_instansi.toLowerCase().includes(q)) ||
-          (w.alamat && w.alamat.toLowerCase().includes(q)) ||
-          (w.jenis_kejahatan && w.jenis_kejahatan.toLowerCase().includes(q)) ||
-          (w.kamar && w.kamar.toLowerCase().includes(q)) ||
-          (w.nomor_surat_penahanan && w.nomor_surat_penahanan.toLowerCase().includes(q))
-        : true;
+    const baseList = searchQuery.trim()
+      ? searchWbpList(wbpList, searchQuery, { includeExtendedFields: true })
+      : wbpList;
 
+    if (filterBatch === 'Semua' && filterBlok === 'Semua' && filterKategori === 'Semua') {
+      return baseList;
+    }
+
+    return baseList.filter((w) => {
       const matchBatch = filterBatch !== 'Semua' ? w.batch_bpjs === filterBatch : true;
       const matchBlok = filterBlok !== 'Semua' ? w.blok === filterBlok : true;
       const matchKategori = filterKategori !== 'Semua' ? w.kategori === filterKategori : true;
-
-      return matchSearch && matchBatch && matchBlok && matchKategori;
+      return matchBatch && matchBlok && matchKategori;
     });
   }, [wbpList, searchQuery, filterBatch, filterBlok, filterKategori]);
 
@@ -200,7 +206,7 @@ export default function WbpDirectory({ onSelectWbp }: WbpDirectoryProps) {
       Pekerjaan: w.pekerjaan || '-',
       'Jenis Kejahatan': w.jenis_kejahatan || '-',
       Kategori: w.kategori,
-      'Lama Pidana': w.lama_pidana || '-',
+      'Lama Pidana': formatSentenceDurationDisplay(w.lama_pidana),
       'Tanggal Masuk': w.tanggal_masuk || '-',
       'Tgl Ekspirasi': w.tgl_ekspirasi || '-',
       'Sisa Bulan ke Ekspirasi': w.tgl_ekspirasi ? calculateSisaBulan(w.tgl_ekspirasi) : '-',
@@ -245,7 +251,7 @@ export default function WbpDirectory({ onSelectWbp }: WbpDirectoryProps) {
       w.pekerjaan || '',
       w.jenis_kejahatan || '',
       w.kategori || '',
-      w.lama_pidana || '',
+      formatSentenceDurationDisplay(w.lama_pidana) === '-' ? '' : formatSentenceDurationDisplay(w.lama_pidana),
       w.tanggal_masuk || '',
       w.tgl_ekspirasi || '',
       w.tgl_ekspirasi ? calculateSisaBulan(w.tgl_ekspirasi) : '',
@@ -275,113 +281,99 @@ export default function WbpDirectory({ onSelectWbp }: WbpDirectoryProps) {
     });
   };
 
-  const getBatchColor = (batch: string) => {
-    const found = batches.find((b) => b.nama.toLowerCase() === batch.toLowerCase());
-    return found ? found.warna : '#FFFFFF';
-  };
+  const getBatchColor = (batch: string) => getBatchBadgeColor(batch, batches, '#FFFFFF');
 
   return (
-    <div className="space-y-5">
-      {/* Top Banner and Actions */}
-      <div className="bg-white dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-800 p-4 shadow-xs space-y-4">
-        <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4">
-          <div>
-            <div className="flex items-center gap-2">
-              <Users className="w-5 h-5 text-teal-700 dark:text-teal-400" />
-              <h2 className="text-base font-bold text-slate-900 dark:text-white">
-                Direktori Pasien Warga Binaan Pemasyarakatan (DATA_WBP)
-              </h2>
-            </div>
-            <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-              Struktur lengkap 30 kolom sesuai master Excel <code className="bg-slate-100 dark:bg-slate-800 px-1 rounded font-mono">MASTER_KLINIK.xlsx</code> ({filteredList.length} dari {wbpList.length} WBP)
-            </p>
-          </div>
-
-          <div className="flex flex-wrap items-center gap-2">
-            {/* View Mode Switcher */}
-            <div className="flex items-center p-1 bg-slate-100 dark:bg-slate-800 rounded-lg border border-slate-200 dark:border-slate-700 text-xs">
+    <div className="space-y-6">
+      <PageHeader
+        eyebrow="Pelayanan Klinis"
+        title="Direktori Warga Binaan (DATA_WBP)"
+        description="Basis data 30 kolom warga binaan sesuai struktur MASTER_KLINIK.xlsx."
+        meta={
+          <span className="font-mono">
+            {filteredList.length} dari {wbpList.length} WBP
+          </span>
+        }
+        actions={
+          <>
+            <div className="flex items-center p-0.5 bg-slate-100 dark:bg-slate-800 rounded-lg border border-slate-200 dark:border-slate-700 text-xs">
               <button
                 type="button"
                 onClick={() => setViewMode('full')}
-                className={`px-3 py-1.5 rounded-md font-semibold transition-all ${
+                className={`px-2.5 py-1.5 rounded-md font-medium inline-flex items-center gap-1.5 transition-colors ${
                   viewMode === 'full'
-                    ? 'bg-white dark:bg-slate-900 text-teal-800 dark:text-teal-300 shadow-xs font-bold'
-                    : 'text-slate-600 dark:text-slate-400'
+                    ? 'bg-white dark:bg-slate-900 text-teal-700 dark:text-teal-300 shadow-2xs font-semibold'
+                    : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
                 }`}
               >
-                📊 Tabel Lengkap Excel (30 Kolom)
+                <Table2 className="w-3.5 h-3.5" />
+                <span>Lengkap (30 Kolom)</span>
               </button>
               <button
                 type="button"
                 onClick={() => setViewMode('compact')}
-                className={`px-3 py-1.5 rounded-md font-semibold transition-all ${
+                className={`px-2.5 py-1.5 rounded-md font-medium inline-flex items-center gap-1.5 transition-colors ${
                   viewMode === 'compact'
-                    ? 'bg-white dark:bg-slate-900 text-teal-800 dark:text-teal-300 shadow-xs font-bold'
-                    : 'text-slate-600 dark:text-slate-400'
+                    ? 'bg-white dark:bg-slate-900 text-teal-700 dark:text-teal-300 shadow-2xs font-semibold'
+                    : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
                 }`}
               >
-                📋 Ringkas
+                <List className="w-3.5 h-3.5" />
+                <span>Ringkas</span>
               </button>
             </div>
 
-            {/* Quick Copy to Sheets/Excel */}
             <button
               type="button"
               onClick={handleCopyTsv}
               title="Salin seluruh data dalam format TSV untuk dipaste langsung di Google Sheets atau Excel"
-              className="px-3 py-1.5 bg-slate-100 hover:bg-slate-200 dark:bg-slate-800 dark:hover:bg-slate-700 text-slate-800 dark:text-slate-200 text-xs font-semibold rounded-lg flex items-center gap-1.5 transition-colors border border-slate-200 dark:border-slate-700"
+              className="px-3 py-1.5 bg-white hover:bg-slate-50 dark:bg-slate-800 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 text-xs font-medium rounded-lg inline-flex items-center gap-1.5 transition-colors border border-slate-200 dark:border-slate-700"
             >
               {copiedTsv ? (
                 <>
                   <Check className="w-3.5 h-3.5 text-emerald-600" />
-                  <span>Tersalin ke Clipboard!</span>
+                  <span>Tersalin</span>
                 </>
               ) : (
                 <>
-                  <Copy className="w-3.5 h-3.5 text-slate-500" />
-                  <span>Salin Format Sheets/Excel</span>
+                  <Copy className="w-3.5 h-3.5 text-slate-400" />
+                  <span>Salin Sheets</span>
                 </>
               )}
             </button>
 
-            {/* Export Excel */}
             <button
               type="button"
               onClick={handleExportExcel}
-              className="px-3 py-1.5 bg-slate-100 hover:bg-slate-200 dark:bg-slate-800 dark:hover:bg-slate-700 text-slate-800 dark:text-slate-200 text-xs font-semibold rounded-lg flex items-center gap-1.5 transition-colors border border-slate-200 dark:border-slate-700"
+              className="px-3 py-1.5 bg-white hover:bg-slate-50 dark:bg-slate-800 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 text-xs font-medium rounded-lg inline-flex items-center gap-1.5 transition-colors border border-slate-200 dark:border-slate-700"
             >
-              <Download className="w-3.5 h-3.5 text-teal-600" />
-              <span>Ekspor Excel (.xlsx)</span>
+              <Download className="w-3.5 h-3.5 text-slate-500" />
+              <span>Ekspor .xlsx</span>
             </button>
 
-            {/* Add WBP */}
             <button
               type="button"
               onClick={handleOpenAdd}
-              className="px-3.5 py-1.5 bg-teal-700 hover:bg-teal-800 text-white text-xs font-semibold rounded-lg flex items-center gap-1.5 transition-colors shadow-xs"
+              className="px-3.5 py-1.5 bg-teal-700 hover:bg-teal-800 text-white text-xs font-semibold rounded-lg inline-flex items-center gap-1.5 transition-colors"
             >
               <Plus className="w-4 h-4" />
               <span>Tambah WBP</span>
             </button>
-          </div>
-        </div>
+          </>
+        }
+        toolbar={
+          <div className="grid grid-cols-1 sm:grid-cols-4 gap-2.5">
+            <div className="relative">
+              <Search className="w-3.5 h-3.5 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2" />
+              <input
+                type="text"
+                value={searchQuery}
+                onChange={(e) => setSearchQuery(e.target.value)}
+                placeholder="Cari nama, NIK, No Reg, kamar, perkara..."
+                className="w-full pl-8 pr-3 py-1.5 text-xs bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-lg text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-teal-600/30"
+              />
+            </div>
 
-        {/* Filters Strip */}
-        <div className="grid grid-cols-1 sm:grid-cols-4 gap-2.5 pt-3 border-t border-slate-100 dark:border-slate-800">
-          {/* Search Query */}
-          <div className="relative">
-            <Search className="w-3.5 h-3.5 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2" />
-            <input
-              type="text"
-              value={searchQuery}
-              onChange={(e) => setSearchQuery(e.target.value)}
-              placeholder="Cari nama, NIK, No Reg, kamar, perkara..."
-              className="w-full pl-8 pr-3 py-1.5 text-xs bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-lg text-slate-900 dark:text-white focus:outline-none focus:ring-1 focus:ring-teal-500"
-            />
-          </div>
-
-          {/* Filter Batch */}
-          <div>
             <select
               value={filterBatch}
               onChange={(e) => setFilterBatch(e.target.value)}
@@ -394,10 +386,7 @@ export default function WbpDirectory({ onSelectWbp }: WbpDirectoryProps) {
                 </option>
               ))}
             </select>
-          </div>
 
-          {/* Filter Blok */}
-          <div>
             <select
               value={filterBlok}
               onChange={(e) => setFilterBlok(e.target.value)}
@@ -409,10 +398,7 @@ export default function WbpDirectory({ onSelectWbp }: WbpDirectoryProps) {
               <option value="Blok Wanita">Blok Wanita</option>
               <option value="Sel Isolasi">Sel Isolasi</option>
             </select>
-          </div>
 
-          {/* Filter Kategori */}
-          <div>
             <select
               value={filterKategori}
               onChange={(e) => setFilterKategori(e.target.value)}
@@ -423,8 +409,8 @@ export default function WbpDirectory({ onSelectWbp }: WbpDirectoryProps) {
               <option value="Tahanan">Tahanan</option>
             </select>
           </div>
-        </div>
-      </div>
+        }
+      />
 
       {/* Main Table: Full 30 Columns with Sticky Header and Sticky Columns */}
       <div className="bg-white dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-800 shadow-xs overflow-hidden">
@@ -658,7 +644,7 @@ export default function WbpDirectory({ onSelectWbp }: WbpDirectoryProps) {
                         <>
                           {/* 15. Lama Pidana */}
                           <td className="py-2 px-3 whitespace-nowrap font-mono text-slate-700 dark:text-slate-300">
-                            {w.lama_pidana || '-'}
+                            {formatSentenceDurationDisplay(w.lama_pidana)}
                           </td>
 
                           {/* 16. Tanggal Masuk */}
@@ -870,11 +856,8 @@ export default function WbpDirectory({ onSelectWbp }: WbpDirectoryProps) {
             </div>
           )}
 
-          <div className="flex items-center gap-3">
-            <span className="flex items-center gap-1.5">
-              <span className="w-2.5 h-2.5 rounded-full bg-teal-600 inline-block" />
-              Tabel Lengkap 30 Kolom Sesuai MASTER_KLINIK.xlsx
-            </span>
+          <div className="text-[11px] text-slate-500 dark:text-slate-400">
+            Struktur 30 kolom MASTER_KLINIK.xlsx
           </div>
         </div>
       </div>
@@ -971,7 +954,7 @@ export default function WbpDirectory({ onSelectWbp }: WbpDirectoryProps) {
                   </div>
                   <div>
                     <span className="text-[10px] text-slate-400 block">Lama Pidana</span>
-                    <strong className="text-slate-800 dark:text-slate-200">{detailModal.item.lama_pidana || '-'}</strong>
+                    <strong className="text-slate-800 dark:text-slate-200">{formatSentenceDurationDisplay(detailModal.item.lama_pidana)}</strong>
                   </div>
                   <div>
                     <span className="text-[10px] text-slate-400 block">Tanggal Masuk</span>
@@ -1343,15 +1326,53 @@ export default function WbpDirectory({ onSelectWbp }: WbpDirectoryProps) {
 
                   <div>
                     <label className="block font-semibold text-slate-700 dark:text-slate-300 mb-1">
-                      Lama Pidana
+                      Lama Pidana (Tahun &amp; Bulan)
                     </label>
-                    <input
-                      type="text"
-                      value={formData.lama_pidana || ''}
-                      onChange={(e) => setFormData({ ...formData, lama_pidana: e.target.value })}
-                      placeholder="Contoh: 15 Thn 0 Bln"
-                      className="w-full px-3 py-2 bg-slate-50 dark:bg-slate-800 border border-slate-300 dark:border-slate-700 rounded-lg text-slate-900 dark:text-white"
-                    />
+                    <div className="grid grid-cols-2 gap-2">
+                      <div className="relative">
+                        <input
+                          type="number"
+                          min={0}
+                          max={99}
+                          value={parseSentenceDuration(formData.lama_pidana).tahun || ''}
+                          onChange={(e) => {
+                            const current = parseSentenceDuration(formData.lama_pidana);
+                            setFormData({
+                              ...formData,
+                              lama_pidana: combineSentenceDuration(e.target.value, current.bulan),
+                            });
+                          }}
+                          placeholder="0"
+                          className="w-full pl-3 pr-10 py-2 bg-slate-50 dark:bg-slate-800 border border-slate-300 dark:border-slate-700 rounded-lg text-slate-900 dark:text-white tabular-nums"
+                        />
+                        <span className="absolute right-2.5 top-1/2 -translate-y-1/2 text-[11px] font-semibold text-slate-400 pointer-events-none">
+                          Thn
+                        </span>
+                      </div>
+                      <div className="relative">
+                        <input
+                          type="number"
+                          min={0}
+                          max={11}
+                          value={parseSentenceDuration(formData.lama_pidana).bulan || ''}
+                          onChange={(e) => {
+                            const current = parseSentenceDuration(formData.lama_pidana);
+                            setFormData({
+                              ...formData,
+                              lama_pidana: combineSentenceDuration(current.tahun, e.target.value),
+                            });
+                          }}
+                          placeholder="0"
+                          className="w-full pl-3 pr-10 py-2 bg-slate-50 dark:bg-slate-800 border border-slate-300 dark:border-slate-700 rounded-lg text-slate-900 dark:text-white tabular-nums"
+                        />
+                        <span className="absolute right-2.5 top-1/2 -translate-y-1/2 text-[11px] font-semibold text-slate-400 pointer-events-none">
+                          Bln
+                        </span>
+                      </div>
+                    </div>
+                    <p className="mt-1 text-[10px] text-slate-500 dark:text-slate-400">
+                      Tampilan: <strong className="text-slate-700 dark:text-slate-200">{formatSentenceDurationDisplay(formData.lama_pidana)}</strong>
+                    </p>
                   </div>
 
                   <div>

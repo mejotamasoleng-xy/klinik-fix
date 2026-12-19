@@ -19,14 +19,26 @@ import {
   Pill,
   Stethoscope,
   X,
+  Plus,
+  RefreshCw,
 } from 'lucide-react';
 import {
   exportComprehensiveBackupToExcel,
   parseComprehensiveExcelBackup,
   parseFileInBrowser,
 } from '../lib/excelExport';
-import { store, normalizeDateIndo, determineBlokByKamar, useStoreSync, getWitaTodayIso, formatDateTimeWita } from '../lib/storage';
-import { KunjunganItem, MasterObatItem, PenyakitItem, ReferensiItem, WbpItem } from '../types';
+import {
+  store,
+  normalizeDateIndo,
+  normalizeJamKunjungan,
+  determineBlokByKamar,
+  useStoreSync,
+  getWitaTodayIso,
+  formatDateTimeWita,
+} from '../lib/storage';
+import { KunjunganItem, MasterObatItem, ModePemakaianObat, PenyakitItem, ReferensiItem, WbpItem } from '../types';
+import { normalizeBatchBpjsName } from '../lib/batchBpjsUtils';
+import WbpSelectiveImporter from './WbpSelectiveImporter';
 
 type ImportEntityType = 'wbp' | 'kunjungan' | 'referensi' | 'master_obat' | 'penyakit';
 
@@ -38,14 +50,22 @@ interface BackupPreview {
   counts: {
     wbp: number;
     kunjunganAktif: number;
+    kunjunganArsip: number;
     kunjunganSampah: number;
     referensi: number;
     penyakit: number;
     masterObat: number;
     resepObat: number;
+    stokMutasi: number;
+    stokMutasiArsip: number;
+    observasi: number;
+    observasiLogs: number;
     batches: number;
+    riwayatPindahKamar: number;
     sidbHistory: number;
     auditLogs: number;
+    hasLaporanConfig: boolean;
+    hasSignatureDefaults: boolean;
     theme: string;
   };
 }
@@ -69,12 +89,21 @@ export default function DataImporter() {
 
   const existingWbp = store.getWbpList();
   const rawVisits = store.getRawKunjungan();
-  const activeVisitsCount = rawVisits.filter((k) => !k.dihapus).length;
+  const archiveYearSummaries = store.getArchiveYearSummaries();
+  const activeVisitsCount = rawVisits.filter((k) => !k.dihapus && !k.arsip).length;
+  const archivedVisitsCount = archiveYearSummaries.reduce((sum, y) => sum + (y.archivedCount || 0), 0);
   const trashVisitsCount = rawVisits.filter((k) => k.dihapus).length;
   const referensiCount = store.getReferensi().length;
   const penyakitCount = store.getPenyakit().length;
   const masterObatCount = store.getMasterObatList().length;
   const resepObatCount = store.getResepObatList().length;
+  const stokMutasiActiveCount = store.getStokMutasiList().length;
+  const stokMutasiArchivedCount = archiveYearSummaries.reduce(
+    (sum, y) => sum + (y.mutasiArchivedCount || 0),
+    0
+  );
+  const observasiCount = store.getObservasiList(false).length;
+  const observasiLogsCount = store.getAllObservasiLogs().length;
   const batchesCount = store.getPengaturan().batches.length;
   const sidbHistoryCount = store.getSidbHistory().length;
   const auditLogsCount = store.getAuditLogs().length;
@@ -152,37 +181,40 @@ export default function DataImporter() {
 
     try {
       if (activeImportType === 'wbp') {
-        const mapped: WbpItem[] = previewRows.map((r, idx) => ({
-          id: String(r.ID || r.id || `wbp-imp-${Date.now()}-${idx}`),
-          no: Number(r.No || idx + 1),
-          nik: String(r.NIK || r.nik || ''),
-          no_reg_instansi: String(r['No Reg Instansi'] || r.no_reg_instansi || ''),
-          nama: String(r.Nama || r.nama || '').trim(),
-          jenis_kelamin: (r['Jenis Kelamin'] || 'Laki-laki') as any,
-          tempat_lahir: String(r['Tempat Lahir'] || ''),
-          tanggal_lahir: String(r['Tanggal Lahir'] || ''),
-          alamat: String(r.Alamat || ''),
-          nama_ayah: String(r['Nama Ayah'] || ''),
-          nama_ibu: String(r['Nama Ibu'] || ''),
-          pekerjaan: String(r.Pekerjaan || ''),
-          jenis_kejahatan: String(r['Jenis Kejahatan'] || ''),
-          kategori: String(r.Kategori || 'Narapidana'),
-          lama_pidana: String(r['Lama Pidana'] || ''),
-          tanggal_masuk: String(r['Tanggal Masuk'] || ''),
-          tgl_ekspirasi: String(r['Tgl Ekspirasi'] || ''),
-          blok: determineBlokByKamar(String(r.Kamar || r.kamar || r['Kamar asli (data SIDB)'] || '').trim()),
-          kamar: String(r.Kamar || r.kamar || '').trim(),
-          kamar_sidb: String(r['Kamar asli (data SIDB)'] || r.Kamar || r.kamar || '').trim(),
-          lokasi_sel: String(r['Lokasi Sel'] || ''),
-          tgl_surat_penahanan: String(r['Tgl Surat Penahanan'] || ''),
-          nomor_surat_penahanan: String(r['Nomor Surat Penahanan'] || ''),
-          status_data: String(r['Status Data'] || 'Aktif'),
-          batch_bpjs: String(r['Batch Pengalihan Faskes BPJS'] || 'Belum masuk batch'),
-          status_skrining: String(r['Status Skrining'] || ''),
-          kendala_bpjs: String(r['Kendala / Catatan BPJS'] || ''),
-          dasar_pbi: String(r['Dasar Pendaftaran PBI'] || ''),
-          catatan_penggabungan: String(r['Catatan Penggabungan'] || ''),
-        }));
+        const mapped: WbpItem[] = previewRows.map((r, idx) => {
+          const rawJk = String(r['Jenis Kelamin'] || r.jenis_kelamin || '').trim().toLowerCase();
+          return {
+            id: String(r.ID || r.id || `wbp-imp-${Date.now()}-${idx}`),
+            no: Number(r.No || idx + 1),
+            nik: String(r.NIK || r.nik || ''),
+            no_reg_instansi: String(r['No Reg Instansi'] || r.no_reg_instansi || ''),
+            nama: String(r.Nama || r.nama || '').trim(),
+            jenis_kelamin: (rawJk.includes('perempuan') || rawJk === 'p' ? 'Perempuan' : 'Laki-laki') as any,
+            tempat_lahir: String(r['Tempat Lahir'] || ''),
+            tanggal_lahir: normalizeDateIndo(r['Tanggal Lahir'] || ''),
+            alamat: String(r.Alamat || ''),
+            nama_ayah: String(r['Nama Ayah'] || ''),
+            nama_ibu: String(r['Nama Ibu'] || ''),
+            pekerjaan: String(r.Pekerjaan || ''),
+            jenis_kejahatan: String(r['Jenis Kejahatan'] || ''),
+            kategori: String(r.Kategori || 'Narapidana'),
+            lama_pidana: String(r['Lama Pidana'] || ''),
+            tanggal_masuk: normalizeDateIndo(r['Tanggal Masuk'] || ''),
+            tgl_ekspirasi: normalizeDateIndo(r['Tgl Ekspirasi'] || ''),
+            blok: determineBlokByKamar(String(r.Kamar || r.kamar || r['Kamar asli (data SIDB)'] || '').trim()),
+            kamar: String(r.Kamar || r.kamar || '').trim(),
+            kamar_sidb: String(r['Kamar asli (data SIDB)'] || r.Kamar || r.kamar || '').trim(),
+            lokasi_sel: String(r['Lokasi Sel'] || ''),
+            tgl_surat_penahanan: normalizeDateIndo(r['Tgl Surat Penahanan'] || ''),
+            nomor_surat_penahanan: String(r['Nomor Surat Penahanan'] || ''),
+            status_data: String(r['Status Data'] || 'Aktif'),
+            batch_bpjs: normalizeBatchBpjsName(String(r['Batch Pengalihan Faskes BPJS'] || 'Belum masuk batch')),
+            status_skrining: String(r['Status Skrining'] || ''),
+            kendala_bpjs: String(r['Kendala / Catatan BPJS'] || ''),
+            dasar_pbi: String(r['Dasar Pendaftaran PBI'] || ''),
+            catatan_penggabungan: String(r['Catatan Penggabungan'] || ''),
+          };
+        });
 
         await store.bulkImportWbp(mapped, importMode === 'replace');
         setSuccessMsg(`Berhasil mengimpor ${mapped.length} data WBP ke Cloud SQL (${importMode === 'replace' ? 'Timpa Semua' : 'Tambah/Gabung'}).`);
@@ -193,6 +225,8 @@ export default function DataImporter() {
           return {
             id: String(r.ID || r.id || `k-imp-${Date.now()}-${idx}`),
             tanggal: normalizeDateIndo(r.Tanggal || r.tanggal || ''),
+            jam_kunjungan:
+              normalizeJamKunjungan(r['Jam Kunjungan'] ?? r['Jam'] ?? r.jam_kunjungan ?? r.jam) || undefined,
             wbp_id: matched ? matched.id : '',
             nama,
             nik: matched?.nik || String(r.NIK || r.nik || ''),
@@ -201,6 +235,9 @@ export default function DataImporter() {
             keluhan3: String(r['Keluhan 3'] || r.keluhan3 || '').trim(),
             kamar: String(r.Kamar || r.kamar || '').trim(),
             terapi: String(r.Terapi || r.terapi || '').trim(),
+            dokter_pemeriksa: String(r['Dokter Pemeriksa'] || r.dokter_pemeriksa || '').trim() || undefined,
+            perawat: String(r.Perawat || r.perawat || '').trim() || undefined,
+            catatan: String(r.Catatan || r.catatan || '').trim() || undefined,
             dihapus: false,
             dibuat_pada: new Date().toISOString(),
           };
@@ -230,24 +267,45 @@ export default function DataImporter() {
         );
       } else if (activeImportType === 'master_obat') {
         const mapped: Omit<MasterObatItem, 'id'>[] = previewRows
-          .map((r) => ({
-            nama: String(r['Nama Obat'] || r.Nama || r.nama || '').trim(),
-            kekuatan: String(r['Kekuatan / Sediaan'] || r.Kekuatan || r.kekuatan || 'Standar').trim(),
-            satuan_terkecil: String(
-              r['Satuan Terkecil'] || r.Satuan || r.satuan_terkecil || 'tablet'
-            )
-              .trim()
-              .toLowerCase(),
-            isi_per_kotak: Math.max(
-              1,
-              Math.round(Number(r['Isi Per Kotak'] || r['Isi per Kotak'] || r.isi_per_kotak || 100))
-            ),
-            isi_per_strip: Math.max(
-              0,
-              Math.round(Number(r['Isi Per Strip'] ?? r['Isi per Strip'] ?? r.isi_per_strip ?? 0))
-            ),
-            aktif: String(r.Aktif ?? r.Status ?? 'Aktif').toLowerCase() !== 'nonaktif',
-          }))
+          .map((r) => {
+            const rawStok = r['Stok Saat Ini'] ?? r['Stok'] ?? r.stok_saat_ini;
+            const rawMin = r['Stok Minimum'] ?? r['Batas Minimum'] ?? r.stok_minimum;
+            const rawVialMl = r['Isi Per Vial (ml)'] ?? r['Isi per Vial (ml)'] ?? r.isi_per_vial_ml;
+            const rawMode = String(r['Mode Pemakaian'] ?? r.mode_pemakaian ?? '').trim().toLowerCase();
+            const parsedMode: ModePemakaianObat | undefined =
+              rawMode === 'tetes' || rawMode === 'oles' || rawMode === 'standar' || rawMode === 'suntik'
+                ? rawMode
+                : undefined;
+
+            return {
+              nama: String(r['Nama Obat'] || r.Nama || r.nama || '').trim(),
+              kekuatan: String(r['Kekuatan / Sediaan'] || r.Kekuatan || r.kekuatan || 'Standar').trim(),
+              satuan_terkecil: String(
+                r['Satuan Terkecil'] || r.Satuan || r.satuan_terkecil || 'tablet'
+              )
+                .trim()
+                .toLowerCase(),
+              isi_per_kotak: Math.max(
+                1,
+                Math.round(Number(r['Isi Per Kotak'] || r['Isi per Kotak'] || r.isi_per_kotak || 100))
+              ),
+              isi_per_strip: Math.max(
+                0,
+                Math.round(Number(r['Isi Per Strip'] ?? r['Isi per Strip'] ?? r.isi_per_strip ?? 0))
+              ),
+              ...(rawVialMl !== undefined && rawVialMl !== '' && Number.isFinite(Number(rawVialMl))
+                ? { isi_per_vial_ml: Math.max(0, Math.round(Number(rawVialMl) * 10000) / 10000) }
+                : {}),
+              ...(rawStok !== undefined && rawStok !== '' && Number.isFinite(Number(rawStok))
+                ? { stok_saat_ini: Math.round(Number(rawStok) * 1000000) / 1000000 }
+                : {}),
+              ...(rawMin !== undefined && rawMin !== '' && Number.isFinite(Number(rawMin))
+                ? { stok_minimum: Math.max(0, Math.round(Number(rawMin) * 1000000) / 1000000) }
+                : {}),
+              ...(parsedMode ? { mode_pemakaian: parsedMode } : {}),
+              aktif: String(r.Aktif ?? r.Status ?? 'Aktif').toLowerCase() !== 'nonaktif',
+            };
+          })
           .filter((o) => Boolean(o.nama));
 
         await store.bulkImportMasterObat(mapped, importMode === 'replace');
@@ -292,8 +350,10 @@ export default function DataImporter() {
       const a = document.createElement('a');
       a.href = url;
       a.download = `CADANGAN_MENYELURUH_KLINIK_DOMPU_${getWitaTodayIso()}.json`;
+      document.body.appendChild(a);
       a.click();
-      URL.revokeObjectURL(url);
+      document.body.removeChild(a);
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
       setSuccessMsg('Cadangan menyeluruh (.json) berhasil diunduh langsung dari Cloud SQL.');
     } catch (err: any) {
       setErrorMsg('Gagal mengunduh cadangan JSON: ' + err.message);
@@ -310,7 +370,7 @@ export default function DataImporter() {
       const jsonStr = await store.exportFullBackupAsync();
       const parsed = JSON.parse(jsonStr);
       exportComprehensiveBackupToExcel(parsed);
-      setSuccessMsg('Buku kerja cadangan Excel lengkap (.xlsx, 10 sheet) berhasil diunduh.');
+      setSuccessMsg('Buku kerja cadangan Excel lengkap (.xlsx, 14 sheet) berhasil diunduh langsung dari Cloud SQL.');
     } catch (err: any) {
       setErrorMsg('Gagal mengunduh cadangan Excel: ' + err.message);
     } finally {
@@ -333,22 +393,31 @@ export default function DataImporter() {
     }
 
     const kunjunganArr = Array.isArray(parsed.kunjungan) ? parsed.kunjungan : [];
+    const mutasiArr = Array.isArray(parsed.stok_obat_mutasi) ? parsed.stok_obat_mutasi : [];
     setBackupPreview({
       rawText,
       fileName,
-      version: parsed.version || '2.0',
+      version: parsed.version || '2.1',
       exportedAt: parsed.exported_at || '-',
       counts: {
         wbp: Array.isArray(parsed.wbp) ? parsed.wbp.length : 0,
-        kunjunganAktif: kunjunganArr.filter((k: any) => !k.dihapus).length,
-        kunjunganSampah: kunjunganArr.filter((k: any) => k.dihapus).length,
+        kunjunganAktif: kunjunganArr.filter((k: any) => !k.dihapus && !k.arsip).length,
+        kunjunganArsip: kunjunganArr.filter((k: any) => Boolean(k.arsip) && !k.dihapus).length,
+        kunjunganSampah: kunjunganArr.filter((k: any) => Boolean(k.dihapus)).length,
         referensi: Array.isArray(parsed.referensi) ? parsed.referensi.length : 0,
         penyakit: Array.isArray(parsed.penyakit) ? parsed.penyakit.length : 0,
         masterObat: Array.isArray(parsed.master_obat) ? parsed.master_obat.length : 0,
         resepObat: Array.isArray(parsed.resep_obat) ? parsed.resep_obat.length : 0,
+        stokMutasi: mutasiArr.length,
+        stokMutasiArsip: mutasiArr.filter((m: any) => Boolean(m.arsip)).length,
+        observasi: Array.isArray(parsed.observasi) ? parsed.observasi.filter((o: any) => !o.dihapus).length : 0,
+        observasiLogs: Array.isArray(parsed.observasi_logs) ? parsed.observasi_logs.length : 0,
         batches: Array.isArray(parsed.pengaturan?.batches) ? parsed.pengaturan.batches.length : 0,
+        riwayatPindahKamar: Array.isArray(parsed.riwayat_pindah_kamar) ? parsed.riwayat_pindah_kamar.length : 0,
         sidbHistory: Array.isArray(parsed.sidb_history) ? parsed.sidb_history.length : 0,
         auditLogs: Array.isArray(parsed.audit_logs) ? parsed.audit_logs.length : 0,
+        hasLaporanConfig: Boolean(parsed.preferences?.laporan_fields),
+        hasSignatureDefaults: Boolean(parsed.preferences?.signature_defaults),
         theme: parsed.preferences?.theme || 'light',
       },
     });
@@ -407,16 +476,23 @@ export default function DataImporter() {
   };
 
   const backupModules = [
-    { label: 'Data WBP (30+ Kolom)', count: `${existingWbp.length} Orang` },
-    { label: 'Kunjungan Harian Aktif', count: `${activeVisitsCount} Baris` },
-    { label: 'Kotak Sampah Kunjungan', count: `${trashVisitsCount} Baris` },
-    { label: 'Referensi Keluhan ICD-10', count: `${referensiCount} Entri` },
-    { label: 'Master Daftar Penyakit', count: `${penyakitCount} Penyakit` },
-    { label: 'Master Obat & Sediaan', count: `${masterObatCount} Item` },
-    { label: 'Resep / Pengeluaran Obat', count: `${resepObatCount} Resep` },
-    { label: 'Pengaturan, Sandi & Batch', count: `${batchesCount} Batch` },
-    { label: 'Riwayat Sinkronisasi SIDB', count: `${sidbHistoryCount} Sesi` },
-    { label: 'Audit Log Aktivitas', count: `${auditLogsCount} Log` },
+    { label: 'Data WBP (30+ Kolom)', count: `${existingWbp.length.toLocaleString('id-ID')} Orang` },
+    { label: 'Kunjungan Aktif', count: `${activeVisitsCount.toLocaleString('id-ID')} Baris` },
+    { label: 'Arsip Kunjungan', count: `${archivedVisitsCount.toLocaleString('id-ID')} Baris` },
+    { label: 'Kotak Sampah', count: `${trashVisitsCount.toLocaleString('id-ID')} Baris` },
+    { label: 'Referensi ICD-10', count: `${referensiCount.toLocaleString('id-ID')} Entri` },
+    { label: 'Master Penyakit', count: `${penyakitCount.toLocaleString('id-ID')} Penyakit` },
+    { label: 'Master Obat & Stok', count: `${masterObatCount.toLocaleString('id-ID')} Item` },
+    { label: 'Resep Obat', count: `${resepObatCount.toLocaleString('id-ID')} Resep` },
+    {
+      label: 'Mutasi Stok & Opname',
+      count: `${(stokMutasiActiveCount + stokMutasiArchivedCount).toLocaleString('id-ID')} Log`,
+    },
+    { label: 'Pasien Observasi', count: `${observasiCount.toLocaleString('id-ID')} Sesi · ${observasiLogsCount.toLocaleString('id-ID')} Log` },
+    { label: 'Batch, TTD & Laporan', count: `${batchesCount.toLocaleString('id-ID')} Batch` },
+    { label: 'Riwayat Pindah Kamar', count: 'Ikut dicadangkan' },
+    { label: 'Riwayat SIDB', count: `${sidbHistoryCount.toLocaleString('id-ID')} Sesi` },
+    { label: 'Audit Log Penuh', count: `${auditLogsCount.toLocaleString('id-ID')}+ Log` },
   ];
 
   const importLabelMap: Record<ImportEntityType, string> = {
@@ -465,10 +541,10 @@ export default function DataImporter() {
               <Users className="w-5 h-5" />
             </div>
             <h3 className="font-bold text-sm text-slate-900 dark:text-white">
-              1. Impor DATA_WBP
+              1. Impor DATA_WBP (Selektif)
             </h3>
             <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">
-              Data warga binaan pemasyarakatan lengkap dengan NIK, tanggal lahir, blok, dan kamar.
+              Mendukung file penuh maupun tambahan saja — dilengkapi pilihan grup &amp; kolom, verifikasi NIK/Nama/Alamat, dan pemilihan timpa data.
             </p>
           </div>
 
@@ -493,7 +569,7 @@ export default function DataImporter() {
               2. Impor Input Harian
             </h3>
             <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">
-              Riwayat kunjungan pasien. Kolom Tanggal, Nama, Keluhan 1-3, Kamar, dan Terapi.
+              Riwayat kunjungan pasien. Kolom Tanggal, Jam Kunjungan, Nama, Keluhan 1-3, Kamar, Terapi, Dokter Pemeriksa, Perawat, dan Catatan.
             </p>
           </div>
 
@@ -543,7 +619,7 @@ export default function DataImporter() {
               4. Impor Master Obat
             </h3>
             <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">
-              Daftar obat (Nama Obat, Kekuatan / Sediaan, Satuan Terkecil, Isi Per Kotak, Aktif).
+              Daftar obat lengkap (Nama Obat, Kekuatan / Sediaan, Satuan Terkecil, Isi Per Kotak, Isi Per Strip, Isi Per Vial (ml), Stok Saat Ini, Stok Minimum, Mode Pemakaian, Aktif).
             </p>
           </div>
 
@@ -584,8 +660,30 @@ export default function DataImporter() {
         </div>
       </div>
 
-      {/* PREVIEW & VALIDATION SECTION */}
-      {previewRows.length > 0 && activeImportType && (
+      {/* SELECTIVE WBP IMPORT WORKBENCH */}
+      {previewRows.length > 0 && activeImportType === 'wbp' && (
+        <WbpSelectiveImporter
+          previewRows={previewRows}
+          previewHeaders={previewHeaders}
+          existingWbp={existingWbp}
+          onCancel={() => {
+            setPreviewRows([]);
+            setActiveImportType(null);
+          }}
+          onSuccess={(msg) => {
+            setSuccessMsg(msg);
+            setErrorMsg(null);
+            setPreviewRows([]);
+            setActiveImportType(null);
+          }}
+          onError={(msg) => {
+            setErrorMsg(msg || null);
+          }}
+        />
+      )}
+
+      {/* PREVIEW & VALIDATION SECTION (OTHER ENTITIES) */}
+      {previewRows.length > 0 && activeImportType && activeImportType !== 'wbp' && (
         <div className="bg-white dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-800 p-5 shadow-xs space-y-4">
           <div className="flex items-center justify-between pb-3 border-b border-slate-100 dark:border-slate-800">
             <div>
@@ -658,31 +756,35 @@ export default function DataImporter() {
               <p className="text-[11px] text-slate-500 mt-0.5">
                 {importMode === 'append'
                   ? 'Data baru akan digabungkan atau diperbarui jika kunci sama. Data lama tetap utuh.'
-                  : 'PERINGATAN: Seluruh data sebelumnya pada modul ini akan dihapus bersih dan digantikan total oleh file baru ini.'}
+                  : activeImportType === 'master_obat'
+                    ? 'PERINGATAN: Seluruh Master Obat, Resep Obat, dan Riwayat Mutasi Stok akan dihapus bersih dan digantikan oleh file baru ini.'
+                    : 'PERINGATAN: Seluruh data sebelumnya pada modul ini akan dihapus bersih dan digantikan total oleh file baru ini.'}
               </p>
             </div>
             <div className="flex flex-wrap items-center gap-2">
               <button
                 type="button"
                 onClick={() => setImportMode('append')}
-                className={`px-3 py-1.5 rounded-lg font-semibold transition-all flex items-center gap-1.5 ${
+                className={`px-3 py-1.5 rounded-lg font-semibold transition-colors flex items-center gap-1.5 ${
                   importMode === 'append'
-                    ? 'bg-teal-700 text-white shadow-xs'
+                    ? 'bg-teal-700 text-white'
                     : 'bg-white dark:bg-slate-700 text-slate-700 dark:text-slate-300 border border-slate-200 dark:border-slate-600'
                 }`}
               >
-                <span>➕ Tambah / Perbarui (Gabung)</span>
+                <Plus className="w-3.5 h-3.5" />
+                <span>Tambah / Perbarui (Gabung)</span>
               </button>
               <button
                 type="button"
                 onClick={() => setImportMode('replace')}
-                className={`px-3 py-1.5 rounded-lg font-semibold transition-all flex items-center gap-1.5 ${
+                className={`px-3 py-1.5 rounded-lg font-semibold transition-colors flex items-center gap-1.5 ${
                   importMode === 'replace'
-                    ? 'bg-rose-600 text-white shadow-xs'
+                    ? 'bg-rose-600 text-white'
                     : 'bg-white dark:bg-slate-700 text-rose-700 dark:text-rose-400 border border-rose-200 dark:border-rose-900/60'
                 }`}
               >
-                <span>🔄 Timpa Semua Data (Replace)</span>
+                <RefreshCw className="w-3.5 h-3.5" />
+                <span>Timpa Semua Data (Replace)</span>
               </button>
             </div>
           </div>
@@ -715,20 +817,19 @@ export default function DataImporter() {
               <span>Cadangan Menyeluruh & Pemulihan Sistem (Full Backup)</span>
             </h3>
             <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-              Mencadangkan dan memulihkan 100% seluruh isi aplikasi langsung dari Cloud SQL (WBP, Kunjungan, Kotak Sampah, Referensi, Penyakit, Master Obat, Resep Obat, Pengaturan Batch & Tanda Tangan, Kata Sandi, Riwayat SIDB, Audit Log, dan Preferensi).
+              Mencadangkan dan memulihkan 100% seluruh isi aplikasi langsung dari Cloud SQL termasuk data arsip, riwayat mutasi stok & stock opname, audit log penuh tanpa batas baris, dan setelan template laporan.
             </p>
           </div>
         </div>
 
         {/* Coverage grid showing every backed-up module */}
-        <div className="grid grid-cols-2 sm:grid-cols-5 gap-2.5">
+        <div className="grid grid-cols-2 sm:grid-cols-4 border border-slate-200 dark:border-slate-800 rounded-xl divide-y sm:divide-x divide-slate-200/80 dark:divide-slate-800 overflow-hidden bg-slate-50/40 dark:bg-slate-800/30">
           {backupModules.map((mod) => (
-            <div
-              key={mod.label}
-              className="p-2.5 rounded-lg bg-slate-50 dark:bg-slate-800/60 border border-slate-200 dark:border-slate-700/70"
-            >
-              <div className="text-[11px] text-slate-500 dark:text-slate-400">{mod.label}</div>
-              <div className="text-xs font-bold font-mono text-slate-900 dark:text-white mt-0.5">{mod.count}</div>
+            <div key={mod.label} className="p-3">
+              <div className="text-[11px] text-slate-500 dark:text-slate-400 truncate">{mod.label}</div>
+              <div className="text-xs font-bold font-mono tabular-nums text-slate-900 dark:text-white mt-0.5">
+                {mod.count}
+              </div>
             </div>
           ))}
         </div>
@@ -739,7 +840,7 @@ export default function DataImporter() {
             type="button"
             disabled={isExportingJson}
             onClick={handleDownloadFullBackupJson}
-            className="px-4 py-2.5 bg-teal-700 hover:bg-teal-800 disabled:opacity-60 text-white text-xs font-semibold rounded-lg flex items-center gap-2 transition-colors shadow-xs"
+            className="px-4 py-2.5 bg-teal-700 hover:bg-teal-800 disabled:opacity-60 text-white text-xs font-semibold rounded-lg flex items-center gap-2 transition-colors shadow-xs whitespace-nowrap shrink-0"
           >
             <Download className="w-4 h-4" />
             <span>{isExportingJson ? 'Menyiapkan JSON...' : 'Unduh Cadangan Lengkap Sistem (.json)'}</span>
@@ -749,13 +850,13 @@ export default function DataImporter() {
             type="button"
             disabled={isExportingExcel}
             onClick={handleDownloadFullBackupExcel}
-            className="px-4 py-2.5 bg-slate-100 hover:bg-slate-200 dark:bg-slate-800 dark:hover:bg-slate-700 disabled:opacity-60 text-slate-800 dark:text-slate-200 text-xs font-semibold rounded-lg flex items-center gap-2 transition-colors border border-slate-200 dark:border-slate-700"
+            className="px-4 py-2.5 bg-slate-100 hover:bg-slate-200 dark:bg-slate-800 dark:hover:bg-slate-700 disabled:opacity-60 text-slate-800 dark:text-slate-200 text-xs font-semibold rounded-lg flex items-center gap-2 transition-colors border border-slate-200 dark:border-slate-700 whitespace-nowrap shrink-0"
           >
             <FileSpreadsheet className="w-4 h-4 text-teal-600" />
-            <span>{isExportingExcel ? 'Menyiapkan Excel...' : 'Unduh Buku Kerja Excel Lengkap (.xlsx)'}</span>
+            <span>{isExportingExcel ? 'Menyiapkan Excel...' : 'Unduh Buku Kerja Excel Lengkap (.xlsx, 14 Sheet)'}</span>
           </button>
 
-          <label className="px-4 py-2.5 bg-slate-100 hover:bg-slate-200 dark:bg-slate-800 dark:hover:bg-slate-700 text-slate-800 dark:text-slate-200 text-xs font-semibold rounded-lg flex items-center gap-2 transition-colors cursor-pointer border border-slate-200 dark:border-slate-700">
+          <label className="px-4 py-2.5 bg-slate-100 hover:bg-slate-200 dark:bg-slate-800 dark:hover:bg-slate-700 text-slate-800 dark:text-slate-200 text-xs font-semibold rounded-lg flex items-center gap-2 transition-colors cursor-pointer border border-slate-200 dark:border-slate-700 whitespace-nowrap shrink-0">
             <RotateCcw className="w-4 h-4 text-amber-600" />
             <span>Pulihkan dari File Cadangan (.json / .xlsx)</span>
             <input
@@ -794,38 +895,63 @@ export default function DataImporter() {
               </button>
             </div>
 
-            <div className="grid grid-cols-2 sm:grid-cols-5 gap-2 text-[11px]">
+            <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-[11px]">
               <div className="bg-white/80 dark:bg-slate-900/60 p-2 rounded border border-amber-200/80 dark:border-amber-900/50">
-                WBP: <strong>{backupPreview.counts.wbp}</strong>
+                WBP: <strong className="font-mono tabular-nums">{backupPreview.counts.wbp}</strong>
               </div>
               <div className="bg-white/80 dark:bg-slate-900/60 p-2 rounded border border-amber-200/80 dark:border-amber-900/50">
-                Kunjungan Aktif: <strong>{backupPreview.counts.kunjunganAktif}</strong>
+                Kunjungan Aktif: <strong className="font-mono tabular-nums">{backupPreview.counts.kunjunganAktif}</strong>
               </div>
               <div className="bg-white/80 dark:bg-slate-900/60 p-2 rounded border border-amber-200/80 dark:border-amber-900/50">
-                Kotak Sampah: <strong>{backupPreview.counts.kunjunganSampah}</strong>
+                Arsip Kunjungan: <strong className="font-mono tabular-nums">{backupPreview.counts.kunjunganArsip}</strong>
               </div>
               <div className="bg-white/80 dark:bg-slate-900/60 p-2 rounded border border-amber-200/80 dark:border-amber-900/50">
-                Referensi ICD-10: <strong>{backupPreview.counts.referensi}</strong>
+                Kotak Sampah: <strong className="font-mono tabular-nums">{backupPreview.counts.kunjunganSampah}</strong>
               </div>
               <div className="bg-white/80 dark:bg-slate-900/60 p-2 rounded border border-amber-200/80 dark:border-amber-900/50">
-                Daftar Penyakit: <strong>{backupPreview.counts.penyakit}</strong>
+                Referensi ICD-10: <strong className="font-mono tabular-nums">{backupPreview.counts.referensi}</strong>
               </div>
               <div className="bg-white/80 dark:bg-slate-900/60 p-2 rounded border border-amber-200/80 dark:border-amber-900/50">
-                Master Obat: <strong>{backupPreview.counts.masterObat}</strong>
+                Daftar Penyakit: <strong className="font-mono tabular-nums">{backupPreview.counts.penyakit}</strong>
               </div>
               <div className="bg-white/80 dark:bg-slate-900/60 p-2 rounded border border-amber-200/80 dark:border-amber-900/50">
-                Resep Obat: <strong>{backupPreview.counts.resepObat}</strong>
+                Master Obat: <strong className="font-mono tabular-nums">{backupPreview.counts.masterObat}</strong>
               </div>
               <div className="bg-white/80 dark:bg-slate-900/60 p-2 rounded border border-amber-200/80 dark:border-amber-900/50">
-                Batch BPJS: <strong>{backupPreview.counts.batches}</strong>
+                Resep Obat: <strong className="font-mono tabular-nums">{backupPreview.counts.resepObat}</strong>
               </div>
               <div className="bg-white/80 dark:bg-slate-900/60 p-2 rounded border border-amber-200/80 dark:border-amber-900/50">
-                Riwayat SIDB: <strong>{backupPreview.counts.sidbHistory}</strong>
+                Mutasi Stok: <strong className="font-mono tabular-nums">{backupPreview.counts.stokMutasi}</strong>
+                {backupPreview.counts.stokMutasiArsip > 0 ? ` (${backupPreview.counts.stokMutasiArsip} arsip)` : ''}
               </div>
               <div className="bg-white/80 dark:bg-slate-900/60 p-2 rounded border border-amber-200/80 dark:border-amber-900/50">
-                Audit Log: <strong>{backupPreview.counts.auditLogs}</strong>
+                Pasien Observasi: <strong className="font-mono tabular-nums">{backupPreview.counts.observasi}</strong> ({backupPreview.counts.observasiLogs} log)
+              </div>
+              <div className="bg-white/80 dark:bg-slate-900/60 p-2 rounded border border-amber-200/80 dark:border-amber-900/50">
+                Batch BPJS: <strong className="font-mono tabular-nums">{backupPreview.counts.batches}</strong>
+              </div>
+              <div className="bg-white/80 dark:bg-slate-900/60 p-2 rounded border border-amber-200/80 dark:border-amber-900/50">
+                Riwayat Pindah Kamar: <strong className="font-mono tabular-nums">{backupPreview.counts.riwayatPindahKamar}</strong>
+              </div>
+              <div className="bg-white/80 dark:bg-slate-900/60 p-2 rounded border border-amber-200/80 dark:border-amber-900/50">
+                Riwayat SIDB: <strong className="font-mono tabular-nums">{backupPreview.counts.sidbHistory}</strong>
+              </div>
+              <div className="bg-white/80 dark:bg-slate-900/60 p-2 rounded border border-amber-200/80 dark:border-amber-900/50">
+                Audit Log: <strong className="font-mono tabular-nums">{backupPreview.counts.auditLogs}</strong>
               </div>
             </div>
+            {(backupPreview.counts.hasLaporanConfig || backupPreview.counts.hasSignatureDefaults) && (
+              <div className="text-[11px] text-teal-800 dark:text-teal-300 bg-teal-50/80 dark:bg-teal-950/40 border border-teal-200 dark:border-teal-900/50 rounded-lg px-3 py-1.5">
+                Setelan preferensi lokal ikut dipulihkan:{' '}
+                {[
+                  backupPreview.counts.hasSignatureDefaults ? 'Default TTD & Kop Surat' : '',
+                  backupPreview.counts.hasLaporanConfig ? 'Template Formulir Laporan Bulanan' : '',
+                  `Tema (${backupPreview.counts.theme})`,
+                ]
+                  .filter(Boolean)
+                  .join(' · ')}
+              </div>
+            )}
 
             <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
               <span className="text-[11px] text-amber-800 dark:text-amber-300">

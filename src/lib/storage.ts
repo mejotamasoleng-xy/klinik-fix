@@ -5,6 +5,7 @@
 
 import { useEffect, useState } from 'react';
 import {
+  ArchiveYearSummary,
   CalculatedKunjungan,
   JenisPenyakit,
   KunjunganItem,
@@ -16,6 +17,10 @@ import {
   SidbUpdateHistory,
   MasterObatItem,
   ResepObatItem,
+  StokMutasiItem,
+  ObservasiHasilAkhir,
+  ObservasiItem,
+  ObservasiLogItem,
 } from '../types';
 import {
   INITIAL_KUNJUNGAN,
@@ -27,6 +32,93 @@ import {
 } from '../data/initialData';
 import { getAuthToken, logoutSession } from './auth';
 import { showToast } from './feedback';
+import { searchWbpList } from './patientSearch';
+import { isWbpArchived, normalizeRoomText } from './kamtibRoomUtils';
+import { normalizeSentenceDuration } from './sentenceDurationUtils';
+import {
+  convertResepQtyToBaseStock,
+  formatDecimalId,
+  formatVialDanMl,
+  isInfusOrFluidObat,
+  isSuntikVialConfig,
+  isVialSuntikCandidate,
+  parseVialMlFromStrength,
+  resolveEffectiveVialMl,
+  roundMl,
+  roundQty,
+} from './pharmacyVialUtils';
+import {
+  compareVisitsAsc,
+  compareVisitsDesc,
+  formatBracketedVisitHeader,
+  formatJamWita,
+  formatJamWitaOrDash,
+  formatVisitDateTimeLabel,
+  getVisitSortableScore,
+  getWitaTimeHHmm,
+  normalizeJamKunjungan,
+} from './visitTimeUtils';
+import {
+  OBSERVASI_HASIL_OPTIONS,
+  compareObservasiDesc,
+  compareObservasiLogsAsc,
+  compareObservasiLogsDesc,
+  findActiveObservasiForPatient,
+  formatObservasiDuration,
+  formatObservasiResepSummary,
+  formatVitalSummary,
+  getObservasiStatusLabel,
+  getWitaDateIndo,
+  hasObservasiLogContent,
+  hasVitalSigns,
+  normalizeObservasiHasil,
+  normalizeObservasiJam,
+  normalizeObservasiResepItems,
+  parseVitalNumber,
+  sanitizeObservasiResepItems,
+} from './observasiUtils';
+import {
+  normalizeBatchBpjsName,
+  normalizeBatchConfigs,
+} from './batchBpjsUtils';
+
+export {
+  OBSERVASI_HASIL_OPTIONS,
+  compareObservasiDesc,
+  compareObservasiLogsAsc,
+  compareObservasiLogsDesc,
+  compareVisitsAsc,
+  compareVisitsDesc,
+  convertResepQtyToBaseStock,
+  findActiveObservasiForPatient,
+  formatBracketedVisitHeader,
+  formatDecimalId,
+  formatJamWita,
+  formatJamWitaOrDash,
+  formatObservasiDuration,
+  formatObservasiResepSummary,
+  formatVialDanMl,
+  formatVisitDateTimeLabel,
+  formatVitalSummary,
+  getObservasiStatusLabel,
+  getVisitSortableScore,
+  getWitaDateIndo,
+  getWitaTimeHHmm,
+  hasObservasiLogContent,
+  hasVitalSigns,
+  isInfusOrFluidObat,
+  isSuntikVialConfig,
+  isVialSuntikCandidate,
+  normalizeJamKunjungan,
+  normalizeObservasiHasil,
+  normalizeObservasiJam,
+  normalizeObservasiResepItems,
+  parseVialMlFromStrength,
+  parseVitalNumber,
+  resolveEffectiveVialMl,
+  roundQty,
+  sanitizeObservasiResepItems,
+};
 
 const STORAGE_KEYS = {
   WBP: 'klinik_dompu_wbp_v1',
@@ -38,6 +130,9 @@ const STORAGE_KEYS = {
   SIDB_HISTORY: 'klinik_dompu_sidb_history_v1',
   MASTER_OBAT: 'klinik_dompu_master_obat_v1',
   RESEP_OBAT: 'klinik_dompu_resep_obat_v1',
+  STOK_MUTASI: 'klinik_dompu_stok_mutasi_v1',
+  OBSERVASI: 'klinik_dompu_observasi_v1',
+  OBSERVASI_LOGS: 'klinik_dompu_observasi_logs_v1',
   SESSION: 'klinik_dompu_session_v1',
   FAILED_ATTEMPTS: 'klinik_dompu_failed_login_v1',
   THEME: 'klinik_dompu_theme',
@@ -139,6 +234,26 @@ export function normalizeDateIndo(raw: any): string {
 
 export const WITA_TIMEZONE = 'Asia/Makassar';
 
+export function parseIsoDateBounds(
+  startIso?: string,
+  endIso?: string
+): { startMs: number | null; endMs: number | null } {
+  const parsePart = (iso?: string, endOfDay = false): number | null => {
+    if (!iso) return null;
+    const clean = String(iso).trim().split('T')[0];
+    const parts = clean.split('-').map(Number);
+    if (parts.length !== 3 || !parts[0] || !parts[1] || !parts[2]) return null;
+    const d = endOfDay
+      ? new Date(parts[0], parts[1] - 1, parts[2], 23, 59, 59, 999)
+      : new Date(parts[0], parts[1] - 1, parts[2], 0, 0, 0, 0);
+    return Number.isNaN(d.getTime()) ? null : d.getTime();
+  };
+  return {
+    startMs: parsePart(startIso, false),
+    endMs: parsePart(endIso, true),
+  };
+}
+
 const witaPartsFormatter = new Intl.DateTimeFormat('en-US', {
   timeZone: WITA_TIMEZONE,
   year: 'numeric',
@@ -190,6 +305,76 @@ export function formatLongDateWita(date: Date = new Date()): string {
   });
 }
 
+export type DateRangePreset =
+  | 'today'
+  | 'yesterday'
+  | 'last_7_days'
+  | 'last_30_days'
+  | 'this_month'
+  | 'last_month'
+  | 'this_year';
+
+export function getWitaPresetRange(preset: DateRangePreset): { start: string; end: string } {
+  const today = getWitaTodayDate();
+  const pad = (n: number) => String(n).padStart(2, '0');
+  const toIso = (d: Date) => `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+  const todayIso = toIso(today);
+
+  if (preset === 'today') {
+    return { start: todayIso, end: todayIso };
+  }
+  if (preset === 'yesterday') {
+    const y = getWitaTodayDate();
+    y.setDate(today.getDate() - 1);
+    const d = toIso(y);
+    return { start: d, end: d };
+  }
+  if (preset === 'last_7_days') {
+    const p = getWitaTodayDate();
+    p.setDate(today.getDate() - 6);
+    return { start: toIso(p), end: todayIso };
+  }
+  if (preset === 'last_30_days') {
+    const p = getWitaTodayDate();
+    p.setDate(today.getDate() - 29);
+    return { start: toIso(p), end: todayIso };
+  }
+  if (preset === 'this_month') {
+    return {
+      start: `${today.getFullYear()}-${pad(today.getMonth() + 1)}-01`,
+      end: todayIso,
+    };
+  }
+  if (preset === 'last_month') {
+    const prevM = today.getMonth() === 0 ? 11 : today.getMonth() - 1;
+    const prevY = today.getMonth() === 0 ? today.getFullYear() - 1 : today.getFullYear();
+    const lastDay = new Date(prevY, prevM + 1, 0).getDate();
+    return {
+      start: `${prevY}-${pad(prevM + 1)}-01`,
+      end: `${prevY}-${pad(prevM + 1)}-${pad(lastDay)}`,
+    };
+  }
+  return {
+    start: `${today.getFullYear()}-01-01`,
+    end: `${today.getFullYear()}-12-31`,
+  };
+}
+
+export function detectActiveWitaPreset(
+  startDate: string,
+  endDate: string,
+  candidates: DateRangePreset[]
+): DateRangePreset | null {
+  if (!startDate || !endDate) return null;
+  for (const preset of candidates) {
+    const range = getWitaPresetRange(preset);
+    if (range.start === startDate && range.end === endDate) {
+      return preset;
+    }
+  }
+  return null;
+}
+
 export function formatDateTimeWita(dateInput: Date | string): string {
   const d = typeof dateInput === 'string' ? new Date(dateInput) : dateInput;
   if (isNaN(d.getTime())) return String(dateInput || '-');
@@ -202,18 +387,9 @@ export function getTodayFormatted(): string {
 }
 
 export function determineBlokByKamar(kamar: string | undefined | null): string {
-  if (!kamar) return '';
-  const clean = String(kamar).trim().toLowerCase();
-  if (
-    !clean ||
-    clean === '-' ||
-    clean === 'kosong' ||
-    clean === 'tidak ada' ||
-    clean === 'null' ||
-    clean === 'undefined'
-  ) {
-    return '';
-  }
+  const normalized = normalizeRoomText(kamar);
+  if (!normalized) return '';
+  const clean = normalized.toLowerCase();
 
   if (clean.includes('tamping')) {
     return 'Blok Atas';
@@ -360,7 +536,7 @@ export function getRelativeTime(dateStr: string): string {
 }
 
 // Storage & Cross-Device Real-Time Sync Manager
-class DataStore {
+export class DataStore {
   private wbpList: WbpItem[] = [];
   private kunjunganList: KunjunganItem[] = [];
   private referensiList: ReferensiItem[] = [];
@@ -370,6 +546,16 @@ class DataStore {
   private sidbHistory: SidbUpdateHistory[] = [];
   private masterObatList: MasterObatItem[] = [];
   private resepObatList: ResepObatItem[] = [];
+  private stokMutasiList: StokMutasiItem[] = [];
+  private observasiList: ObservasiItem[] = [];
+  private observasiLogsList: ObservasiLogItem[] = [];
+  private archiveYears: ArchiveYearSummary[] = [];
+  private archivedYearCache = new Map<
+    number,
+    { kunjungan: KunjunganItem[]; resep_obat: ResepObatItem[]; stok_obat_mutasi: StokMutasiItem[] }
+  >();
+  private archivedYearPromises = new Map<number, Promise<boolean>>();
+  private archivedResepById = new Map<string, ResepObatItem>();
   private listeners = new Set<() => void>();
   private version = 0;
   private syncInFlight: Promise<boolean> | null = null;
@@ -383,6 +569,7 @@ class DataStore {
   private clientId: string;
 
   // Derived data memoization caches (invalidated when `this.version` increments)
+  private cachedAllWbpList: WbpItem[] | null = null;
   private cachedWbpList: WbpItem[] | null = null;
   private cachedWbpVersion = -1;
   private cachedCalcActive: CalculatedKunjungan[] | null = null;
@@ -402,6 +589,7 @@ class DataStore {
   private storageFlushTimer: ReturnType<typeof setTimeout> | null = null;
   private isAuthenticated = false;
   private sseReconnectTimer: ReturnType<typeof setTimeout> | null = null;
+  private sseRetryCount = 0;
   private quotaToastShown = false;
 
   constructor() {
@@ -603,6 +791,7 @@ class DataStore {
       clearTimeout(this.sseReconnectTimer);
       this.sseReconnectTimer = null;
     }
+    this.sseRetryCount = 0;
     if (this.eventSource) {
       this.eventSource.close();
       this.eventSource = null;
@@ -614,7 +803,15 @@ class DataStore {
     const token = getAuthToken();
     if (!token) return;
 
-    this.disconnectSse();
+    if (this.sseReconnectTimer) {
+      clearTimeout(this.sseReconnectTimer);
+      this.sseReconnectTimer = null;
+    }
+    if (this.eventSource) {
+      this.eventSource.close();
+      this.eventSource = null;
+    }
+
     try {
       const es = new EventSource(`/api/events?token=${encodeURIComponent(token)}`);
       this.eventSource = es;
@@ -623,13 +820,16 @@ class DataStore {
         try {
           const msg = JSON.parse(event.data);
           if (msg.type === 'connected') {
-            const shouldSync =
-              this.hasConnectedSseOnce ||
+            this.sseRetryCount = 0;
+            const versionMismatch =
               !this.lastKnownServerVersion ||
-              (msg.version && msg.version !== this.lastKnownServerVersion);
+              (typeof msg.version === 'number' && msg.version !== this.lastKnownServerVersion);
+            const wasConnectedBefore = this.hasConnectedSseOnce;
             this.hasConnectedSseOnce = true;
-            if (shouldSync) {
+            if (versionMismatch) {
               void this.syncFromDatabase();
+            } else if (wasConnectedBefore) {
+              void this.checkForRemoteUpdates();
             }
           } else if (msg.type === 'sync') {
             if (msg.sourceClientId !== this.clientId) {
@@ -645,9 +845,14 @@ class DataStore {
 
       es.onerror = () => {
         es.close();
-        this.eventSource = null;
+        if (this.eventSource === es) {
+          this.eventSource = null;
+        }
         if (this.isAuthenticated && getAuthToken()) {
-          this.sseReconnectTimer = setTimeout(() => this.connectSse(), 4000);
+          this.sseRetryCount += 1;
+          const backoffMs = Math.min(30000, 4000 * Math.pow(1.5, Math.min(this.sseRetryCount - 1, 5)));
+          const jitterMs = Math.floor(Math.random() * 1500);
+          this.sseReconnectTimer = setTimeout(() => this.connectSse(), backoffMs + jitterMs);
         }
       };
     } catch {
@@ -676,7 +881,10 @@ class DataStore {
     });
 
     setInterval(() => {
-      if (document.visibilityState === 'visible') {
+      if (
+        document.visibilityState === 'visible' &&
+        this.eventSource?.readyState !== EventSource.OPEN
+      ) {
         void this.checkForRemoteUpdates();
       }
     }, 12000);
@@ -686,15 +894,47 @@ class DataStore {
   }
 
   private loadFromLocalStorage() {
-    try {
-      const storedWbp = localStorage.getItem(STORAGE_KEYS.WBP);
-      const rawWbp: WbpItem[] = storedWbp ? JSON.parse(storedWbp) : INITIAL_WBP;
-      this.wbpList = rawWbp.map((w) => {
+    if (typeof localStorage === 'undefined') {
+      this.wbpList = INITIAL_WBP.map((w) => {
         const room = (w.kamar || w.kamar_sidb || '').trim();
         return {
           ...w,
           kamar: room,
           blok: determineBlokByKamar(room),
+        };
+      });
+      this.kunjunganList = INITIAL_KUNJUNGAN.map((k) => ({
+        ...k,
+        tanggal: normalizeDateIndo(k.tanggal),
+      }));
+      this.referensiList = INITIAL_REFERENSI;
+      this.penyakitList = INITIAL_PENYAKIT;
+      this.pengaturan = INITIAL_PENGATURAN;
+      this.auditLogs = [];
+      this.sidbHistory = [];
+      this.masterObatList = INITIAL_MASTER_OBAT.map(normalizeMasterObatRecord);
+      this.resepObatList = [];
+      this.stokMutasiList = [];
+      this.observasiList = [];
+      this.observasiLogsList = [];
+      return;
+    }
+
+    try {
+      const storedWbp = localStorage.getItem(STORAGE_KEYS.WBP);
+      const rawWbp: WbpItem[] = storedWbp ? JSON.parse(storedWbp) : INITIAL_WBP;
+      let batchMigrated = false;
+      this.wbpList = rawWbp.map((w) => {
+        const room = (w.kamar || w.kamar_sidb || '').trim();
+        const normalizedBatch = normalizeBatchBpjsName(w.batch_bpjs);
+        if (normalizedBatch !== (w.batch_bpjs || '')) {
+          batchMigrated = true;
+        }
+        return {
+          ...w,
+          kamar: room,
+          blok: determineBlokByKamar(room),
+          batch_bpjs: normalizedBatch,
         };
       });
 
@@ -703,6 +943,7 @@ class DataStore {
         (k: KunjunganItem) => ({
           ...k,
           tanggal: normalizeDateIndo(k.tanggal),
+          jam_kunjungan: normalizeJamKunjungan(k.jam_kunjungan) || undefined,
         })
       );
 
@@ -713,9 +954,27 @@ class DataStore {
       this.penyakitList = storedPenyakit ? JSON.parse(storedPenyakit) : INITIAL_PENYAKIT;
 
       const storedPengaturan = localStorage.getItem(STORAGE_KEYS.PENGATURAN);
-      this.pengaturan = storedPengaturan
+      const parsedPengaturan = storedPengaturan
         ? { ...INITIAL_PENGATURAN, ...JSON.parse(storedPengaturan) }
         : INITIAL_PENGATURAN;
+      const normalizedBatches = normalizeBatchConfigs(parsedPengaturan.batches);
+      if (JSON.stringify(normalizedBatches) !== JSON.stringify(parsedPengaturan.batches || [])) {
+        batchMigrated = true;
+      }
+      this.pengaturan = {
+        ...parsedPengaturan,
+        batches: normalizedBatches,
+      };
+      if (batchMigrated) {
+        try {
+          if (storedWbp) localStorage.setItem(STORAGE_KEYS.WBP, JSON.stringify(this.wbpList));
+          if (storedPengaturan) {
+            localStorage.setItem(STORAGE_KEYS.PENGATURAN, JSON.stringify(this.pengaturan));
+          }
+        } catch {
+          // ignore quota errors during startup migration
+        }
+      }
 
       const storedAudit = localStorage.getItem(STORAGE_KEYS.AUDIT_LOG);
       this.auditLogs = storedAudit ? JSON.parse(storedAudit) : [];
@@ -724,10 +983,41 @@ class DataStore {
       this.sidbHistory = storedSidbHistory ? JSON.parse(storedSidbHistory) : [];
 
       const storedObat = localStorage.getItem(STORAGE_KEYS.MASTER_OBAT);
-      this.masterObatList = storedObat ? JSON.parse(storedObat) : INITIAL_MASTER_OBAT;
+      this.masterObatList = (storedObat ? JSON.parse(storedObat) : INITIAL_MASTER_OBAT).map(
+        normalizeMasterObatRecord
+      );
 
       const storedResep = localStorage.getItem(STORAGE_KEYS.RESEP_OBAT);
       this.resepObatList = storedResep ? JSON.parse(storedResep) : [];
+
+      const storedMutasi = localStorage.getItem(STORAGE_KEYS.STOK_MUTASI);
+      this.stokMutasiList = storedMutasi ? JSON.parse(storedMutasi) : [];
+
+      const storedObservasi = localStorage.getItem(STORAGE_KEYS.OBSERVASI);
+      this.observasiList = storedObservasi
+        ? (JSON.parse(storedObservasi) as ObservasiItem[]).map((o) => ({
+            ...o,
+            tanggal_mulai: normalizeDateIndo(o.tanggal_mulai),
+            jam_mulai: normalizeObservasiJam(o.jam_mulai, false),
+            tanggal_selesai: o.tanggal_selesai ? normalizeDateIndo(o.tanggal_selesai) : undefined,
+            jam_selesai: o.jam_selesai ? normalizeObservasiJam(o.jam_selesai, false) : undefined,
+            hasil_akhir: normalizeObservasiHasil(o.hasil_akhir),
+          }))
+        : [];
+
+      const storedObservasiLogs = localStorage.getItem(STORAGE_KEYS.OBSERVASI_LOGS);
+      const localObatMap = new Map(this.masterObatList.map((o) => [o.id, o]));
+      this.observasiLogsList = storedObservasiLogs
+        ? (JSON.parse(storedObservasiLogs) as ObservasiLogItem[]).map((l) => {
+            const normalizedItems = normalizeObservasiResepItems(l, localObatMap);
+            return {
+              ...l,
+              tanggal: normalizeDateIndo(l.tanggal),
+              jam: normalizeObservasiJam(l.jam, false),
+              resep_items: normalizedItems.length > 0 ? normalizedItems : undefined,
+            };
+          })
+        : [];
     } catch (e) {
       console.error('Failed to load storage, initializing with defaults', e);
       this.wbpList = INITIAL_WBP;
@@ -735,8 +1025,11 @@ class DataStore {
       this.referensiList = INITIAL_REFERENSI;
       this.penyakitList = INITIAL_PENYAKIT;
       this.pengaturan = INITIAL_PENGATURAN;
-      this.masterObatList = INITIAL_MASTER_OBAT;
+      this.masterObatList = INITIAL_MASTER_OBAT.map(normalizeMasterObatRecord);
       this.resepObatList = [];
+      this.stokMutasiList = [];
+      this.observasiList = [];
+      this.observasiLogsList = [];
     }
   }
 
@@ -752,7 +1045,12 @@ class DataStore {
 
     this.syncInFlight = (async () => {
       try {
-        const res = await this.apiFetch('/api/sync/state');
+        const conditionalHeaders: Record<string, string> = {};
+        if (this.lastKnownServerVersion > 0) {
+          conditionalHeaders['If-None-Match'] = `W/"klinik-${this.lastKnownServerVersion}"`;
+        }
+        const res = await this.apiFetch('/api/sync/state', { headers: conditionalHeaders });
+        if (res.status === 304) return true;
         if (!res.ok) return false;
         const snapshot = await res.json();
 
@@ -775,12 +1073,14 @@ class DataStore {
             ...w,
             kamar: room,
             blok: w.blok || determineBlokByKamar(room),
+            batch_bpjs: normalizeBatchBpjsName(w.batch_bpjs),
           };
         });
 
         this.kunjunganList = snapshot.kunjungan.map((k: KunjunganItem) => ({
           ...k,
           tanggal: normalizeDateIndo(k.tanggal),
+          jam_kunjungan: normalizeJamKunjungan(k.jam_kunjungan) || undefined,
         }));
 
         if (Array.isArray(snapshot.referensi) && snapshot.referensi.length > 0) {
@@ -792,7 +1092,11 @@ class DataStore {
         }
 
         if (snapshot.pengaturan && typeof snapshot.pengaturan === 'object') {
-          this.pengaturan = { ...INITIAL_PENGATURAN, ...snapshot.pengaturan };
+          const mergedSettings = { ...INITIAL_PENGATURAN, ...snapshot.pengaturan };
+          this.pengaturan = {
+            ...mergedSettings,
+            batches: normalizeBatchConfigs(mergedSettings.batches),
+          };
         }
 
         if (Array.isArray(snapshot.sidb_history)) {
@@ -804,12 +1108,48 @@ class DataStore {
         }
 
         if (Array.isArray(snapshot.master_obat) && snapshot.master_obat.length > 0) {
-          this.masterObatList = snapshot.master_obat;
+          this.masterObatList = snapshot.master_obat.map(normalizeMasterObatRecord);
         }
 
         if (Array.isArray(snapshot.resep_obat)) {
           this.resepObatList = snapshot.resep_obat;
         }
+
+        if (Array.isArray(snapshot.stok_obat_mutasi)) {
+          this.stokMutasiList = snapshot.stok_obat_mutasi;
+        }
+
+        if (Array.isArray(snapshot.observasi)) {
+          this.observasiList = snapshot.observasi.map((o: ObservasiItem) => ({
+            ...o,
+            tanggal_mulai: normalizeDateIndo(o.tanggal_mulai),
+            jam_mulai: normalizeObservasiJam(o.jam_mulai, false),
+            tanggal_selesai: o.tanggal_selesai ? normalizeDateIndo(o.tanggal_selesai) : undefined,
+            jam_selesai: o.jam_selesai ? normalizeObservasiJam(o.jam_selesai, false) : undefined,
+            hasil_akhir: normalizeObservasiHasil(o.hasil_akhir),
+          }));
+        }
+
+        if (Array.isArray(snapshot.observasi_logs)) {
+          const syncedObatMap = new Map(this.masterObatList.map((o) => [o.id, o]));
+          this.observasiLogsList = snapshot.observasi_logs.map((l: ObservasiLogItem) => {
+            const normalizedItems = normalizeObservasiResepItems(l, syncedObatMap);
+            return {
+              ...l,
+              tanggal: normalizeDateIndo(l.tanggal),
+              jam: normalizeObservasiJam(l.jam, false),
+              resep_items: normalizedItems.length > 0 ? normalizedItems : undefined,
+            };
+          });
+        }
+
+        if (Array.isArray(snapshot.archive_years)) {
+          this.archiveYears = snapshot.archive_years;
+        }
+
+        this.archivedYearCache.clear();
+        this.archivedYearPromises.clear();
+        this.archivedResepById.clear();
 
         this.saveToLocalStorage();
         this.notifyListeners();
@@ -856,6 +1196,15 @@ class DataStore {
       case STORAGE_KEYS.RESEP_OBAT:
         localStorage.setItem(STORAGE_KEYS.RESEP_OBAT, JSON.stringify(this.resepObatList));
         break;
+      case STORAGE_KEYS.STOK_MUTASI:
+        localStorage.setItem(STORAGE_KEYS.STOK_MUTASI, JSON.stringify(this.stokMutasiList));
+        break;
+      case STORAGE_KEYS.OBSERVASI:
+        localStorage.setItem(STORAGE_KEYS.OBSERVASI, JSON.stringify(this.observasiList));
+        break;
+      case STORAGE_KEYS.OBSERVASI_LOGS:
+        localStorage.setItem(STORAGE_KEYS.OBSERVASI_LOGS, JSON.stringify(this.observasiLogsList));
+        break;
     }
   }
 
@@ -871,11 +1220,14 @@ class DataStore {
     const criticalOrder = [
       STORAGE_KEYS.WBP,
       STORAGE_KEYS.KUNJUNGAN,
+      STORAGE_KEYS.OBSERVASI,
+      STORAGE_KEYS.OBSERVASI_LOGS,
       STORAGE_KEYS.RESEP_OBAT,
       STORAGE_KEYS.PENGATURAN,
       STORAGE_KEYS.REFERENSI,
       STORAGE_KEYS.PENYAKIT,
       STORAGE_KEYS.MASTER_OBAT,
+      STORAGE_KEYS.STOK_MUTASI,
       STORAGE_KEYS.SIDB_HISTORY,
       STORAGE_KEYS.AUDIT_LOG,
     ];
@@ -920,6 +1272,8 @@ class DataStore {
       : [
           STORAGE_KEYS.WBP,
           STORAGE_KEYS.KUNJUNGAN,
+          STORAGE_KEYS.OBSERVASI,
+          STORAGE_KEYS.OBSERVASI_LOGS,
           STORAGE_KEYS.REFERENSI,
           STORAGE_KEYS.PENYAKIT,
           STORAGE_KEYS.PENGATURAN,
@@ -927,6 +1281,7 @@ class DataStore {
           STORAGE_KEYS.SIDB_HISTORY,
           STORAGE_KEYS.MASTER_OBAT,
           STORAGE_KEYS.RESEP_OBAT,
+          STORAGE_KEYS.STOK_MUTASI,
         ];
     for (const k of targets) {
       this.dirtyStorageKeys.add(k);
@@ -964,93 +1319,128 @@ class DataStore {
   }
 
   // WBP Methods
-  public getWbpList(): WbpItem[] {
-    if (this.cachedWbpList && this.cachedWbpVersion === this.version) {
-      return this.cachedWbpList;
+  public getAllWbpList(): WbpItem[] {
+    if (this.cachedAllWbpList && this.cachedWbpVersion === this.version) {
+      return this.cachedAllWbpList;
     }
 
     // Single O(K) pass to resolve the latest non-empty room per patient
-    const latestById = new Map<string, { time: number; kamar: string }>();
-    const latestByName = new Map<string, { time: number; kamar: string }>();
+    type RoomCandidate = { dateMs: number; minutes: number; createdMs: number; kamar: string };
+    const latestById = new Map<string, RoomCandidate>();
+    const latestByName = new Map<string, RoomCandidate>();
+    const isNewer = (cand: RoomCandidate, prev?: RoomCandidate) => {
+      if (!prev) return true;
+      if (cand.dateMs !== prev.dateMs) return cand.dateMs > prev.dateMs;
+      if (cand.minutes !== prev.minutes) return cand.minutes > prev.minutes;
+      return cand.createdMs > prev.createdMs;
+    };
 
     for (let i = 0; i < this.kunjunganList.length; i++) {
       const k = this.kunjunganList[i];
       if (k.dihapus) continue;
-      const room = k.kamar ? k.kamar.trim() : '';
-      if (!room || room === '-') continue;
-      const time = parseDateMs(k.tanggal) ?? 0;
+      const room = normalizeRoomText(k.kamar);
+      if (!room) continue;
+      const score = getVisitSortableScore(k);
+      const candidate: RoomCandidate = { ...score, kamar: room };
 
       if (k.wbp_id) {
         const prev = latestById.get(k.wbp_id);
-        if (!prev || time > prev.time) {
-          latestById.set(k.wbp_id, { time, kamar: room });
+        if (isNewer(candidate, prev)) {
+          latestById.set(k.wbp_id, candidate);
         }
       }
       if (k.nama) {
         const cleanName = k.nama.trim().toLowerCase();
         if (cleanName) {
           const prev = latestByName.get(cleanName);
-          if (!prev || time > prev.time) {
-            latestByName.set(cleanName, { time, kamar: room });
+          if (isNewer(candidate, prev)) {
+            latestByName.set(cleanName, candidate);
           }
         }
       }
     }
 
-    const result = this.wbpList.map((w) => {
+    const allResult = this.wbpList.map((w) => {
       const cleanName = w.nama ? w.nama.trim().toLowerCase() : '';
       const fromId = latestById.get(w.id);
       const fromName = cleanName ? latestByName.get(cleanName) : undefined;
-      let latestRoom = '';
+      let latestCandidate: RoomCandidate | undefined;
       if (fromId && fromName) {
-        latestRoom = fromId.time >= fromName.time ? fromId.kamar : fromName.kamar;
+        latestCandidate = isNewer(fromId, fromName) ? fromId : fromName;
       } else {
-        latestRoom = fromId?.kamar || fromName?.kamar || '';
+        latestCandidate = fromId || fromName;
       }
 
-      const currentRoom = (latestRoom || w.kamar_sidb || w.kamar || '').trim();
-      const currentBlok = determineBlokByKamar(currentRoom);
+      const masterRoom = normalizeRoomText(w.kamar || w.kamar_sidb);
+      const sumber = (w.sumber_update || '').trim().toLowerCase();
+      const isKamtibOrSidb = sumber.includes('kamtib') || sumber.includes('sidb');
+      const masterUpdatedMs = w.terakhir_diperbarui ? Date.parse(w.terakhir_diperbarui) : NaN;
+      const latestVisitMs = latestCandidate?.createdMs || 0;
+
+      // If Kamtib or SIDB updated the room more recently than the latest recorded visit,
+      // master WBP room wins so Klinik immediately reflects Kamtib changes while historical visits keep old kamar.
+      const preferMasterRoom =
+        Boolean(masterRoom) &&
+        isKamtibOrSidb &&
+        !Number.isNaN(masterUpdatedMs) &&
+        masterUpdatedMs >= latestVisitMs;
+
+      const currentRoom = preferMasterRoom
+        ? masterRoom
+        : normalizeRoomText(latestCandidate?.kamar || masterRoom);
+      const currentBlok = preferMasterRoom
+        ? (w.blok || determineBlokByKamar(currentRoom))
+        : (determineBlokByKamar(currentRoom) || w.blok || '');
       return {
         ...w,
         kamar: currentRoom,
+        kamar_sidb: normalizeRoomText(w.kamar_sidb),
         blok: currentBlok,
       };
     });
 
-    this.cachedWbpList = result;
+    this.cachedAllWbpList = allResult;
+    this.cachedWbpList = allResult.filter((w) => !isWbpArchived(w));
     this.cachedWbpVersion = this.version;
-    return result;
+    return allResult;
   }
 
+  // Active WBP list only (excludes WBP archived as Bebas / Pindah)
+  public getWbpList(): WbpItem[] {
+    if (this.cachedWbpList && this.cachedWbpVersion === this.version) {
+      return this.cachedWbpList;
+    }
+    this.getAllWbpList();
+    return this.cachedWbpList || [];
+  }
+
+  // Resolves across all WBP (including archived) so historical medical records remain accessible
   public getWbpById(id: string): WbpItem | undefined {
-    return this.getWbpList().find((w) => w.id === id);
+    return this.getAllWbpList().find((w) => w.id === id);
   }
 
-  public findWbpByNameOrNik(query: string): WbpItem[] {
-    const clean = query.trim().toLowerCase();
-    if (!clean) return [];
-    return this.getWbpList().filter(
-      (w) =>
-        w.nama.toLowerCase().includes(clean) ||
-        (w.nik && w.nik.toLowerCase().includes(clean)) ||
-        (w.no_reg_instansi && w.no_reg_instansi.toLowerCase().includes(clean))
-    );
+  public findWbpByNameOrNik(query: string, limit?: number): WbpItem[] {
+    return searchWbpList(this.getWbpList(), query, { limit });
   }
 
   public addWbp(item: Omit<WbpItem, 'id' | 'no'>): WbpItem {
     const newId = 'wbp-' + Date.now() + '-' + Math.random().toString(36).substring(2, 6);
     const newNo = this.wbpList.length > 0 ? Math.max(...this.wbpList.map((w) => w.no || 0)) + 1 : 1;
-    const cleanRoom = (item.kamar || item.kamar_sidb || '').trim();
+    const cleanRoom = normalizeRoomText(item.kamar || item.kamar_sidb);
     const autoBlok = determineBlokByKamar(cleanRoom);
+    const nowIso = new Date().toISOString();
     const newItem: WbpItem = {
       ...item,
       id: newId,
       no: newNo,
       kamar: cleanRoom,
       blok: autoBlok,
-      kamar_sidb: item.kamar_sidb || cleanRoom,
-      dibuat_pada: new Date().toISOString(),
-      terakhir_diperbarui: new Date().toISOString(),
+      kamar_sidb: normalizeRoomText(item.kamar_sidb || cleanRoom),
+      kamar_sejak: cleanRoom ? (item.kamar_sejak || nowIso) : (item.kamar_sejak || ''),
+      status_arsip: item.status_arsip || 'aktif',
+      batch_bpjs: normalizeBatchBpjsName(item.batch_bpjs),
+      dibuat_pada: nowIso,
+      terakhir_diperbarui: nowIso,
     };
     this.wbpList.push(newItem);
     this.saveToLocalStorage();
@@ -1072,19 +1462,27 @@ class DataStore {
   public updateWbp(id: string, updates: Partial<WbpItem>, syncToServer = true): WbpItem | null {
     const idx = this.wbpList.findIndex((w) => w.id === id);
     if (idx === -1) return null;
-    const finalKamar = updates.kamar !== undefined ? updates.kamar.trim() : (this.wbpList[idx].kamar || '').trim();
+    const finalKamar =
+      updates.kamar !== undefined
+        ? normalizeRoomText(updates.kamar)
+        : normalizeRoomText(this.wbpList[idx].kamar);
     const finalBlok =
       updates.kamar !== undefined
         ? determineBlokByKamar(finalKamar)
         : updates.blok !== undefined
           ? updates.blok
           : determineBlokByKamar(finalKamar);
+    const finalBatch =
+      updates.batch_bpjs !== undefined
+        ? normalizeBatchBpjsName(updates.batch_bpjs)
+        : normalizeBatchBpjsName(this.wbpList[idx].batch_bpjs);
 
     this.wbpList[idx] = {
       ...this.wbpList[idx],
       ...updates,
       kamar: finalKamar,
       blok: finalBlok,
+      batch_bpjs: finalBatch,
       terakhir_diperbarui: new Date().toISOString(),
     };
     this.saveToLocalStorage();
@@ -1128,96 +1526,141 @@ class DataStore {
     updatedWbp: WbpItem[];
     missingIds: string[];
     history: Omit<SidbUpdateHistory, 'id'>;
-  }) {
+  }): Promise<{ added: number; updated: number; flagged: number; archived: number; loggedRooms: number }> {
     const nowIso = new Date().toISOString();
-    const changedItems: WbpItem[] = [];
+    const witaDateStr = new Date().toLocaleDateString('id-ID', {
+      timeZone: WITA_TIMEZONE,
+      day: '2-digit',
+      month: '2-digit',
+      year: 'numeric',
+    });
 
-    params.newWbp.forEach((w) => {
-      const cleanRoom = (w.kamar || w.kamar_sidb || '').trim();
-      const item: WbpItem = {
+    const normalizedNew = params.newWbp.map((w) => {
+      const cleanRoom = '11';
+      return {
         ...w,
+        lama_pidana: normalizeSentenceDuration(w.lama_pidana),
         kamar: cleanRoom,
+        kamar_sidb: cleanRoom,
         blok: determineBlokByKamar(cleanRoom),
+        kamar_sejak: nowIso,
+        batch_bpjs: 'Belum masuk batch',
+        status_arsip: 'aktif' as const,
         sumber_update: 'SIDB',
         terakhir_diperbarui: nowIso,
         dibuat_pada: w.dibuat_pada || nowIso,
       };
-      this.wbpList.push(item);
-      changedItems.push(item);
     });
 
-    params.updatedWbp.forEach((u) => {
-      const idx = this.wbpList.findIndex((w) => w.id === u.id);
-      if (idx !== -1) {
-        const cleanRoom = (u.kamar || u.kamar_sidb || '').trim();
-        this.wbpList[idx] = {
-          ...this.wbpList[idx],
-          ...u,
-          kamar: cleanRoom,
-          blok: determineBlokByKamar(cleanRoom),
-          sumber_update: 'SIDB',
-          terakhir_diperbarui: nowIso,
-        };
-        changedItems.push(this.wbpList[idx]);
-      }
+    const normalizedUpdated = params.updatedWbp.map((u) => {
+      const cleanRoom = normalizeRoomText(u.kamar || u.kamar_sidb);
+      return {
+        ...u,
+        lama_pidana: normalizeSentenceDuration(u.lama_pidana),
+        kamar: cleanRoom,
+        kamar_sidb: normalizeRoomText(u.kamar_sidb || cleanRoom),
+        blok: determineBlokByKamar(cleanRoom),
+        status_arsip: 'aktif' as const,
+        perlu_dicek: false,
+        sumber_update: 'SIDB',
+        terakhir_diperbarui: nowIso,
+      };
     });
 
-    params.missingIds.forEach((id) => {
-      const idx = this.wbpList.findIndex((w) => w.id === id);
-      if (idx !== -1) {
-        this.wbpList[idx] = {
-          ...this.wbpList[idx],
-          perlu_dicek: true,
-          sumber_update: 'SIDB',
-          terakhir_diperbarui: nowIso,
-        };
-        changedItems.push(this.wbpList[idx]);
-      }
-    });
-
-    const histItem: SidbUpdateHistory = {
-      ...params.history,
-      id: 'sidb-' + Date.now(),
+    let serverResult = {
+      added: normalizedNew.length,
+      updated: normalizedUpdated.length,
+      flagged: 0,
+      archived: 0,
+      loggedRooms: 0,
     };
-    this.sidbHistory.unshift(histItem);
-    this.saveToLocalStorage();
-    this.notifyListeners();
 
     if (typeof window !== 'undefined') {
-      await this.enqueueBatchWrite(async () => {
-        if (changedItems.length > 0) {
-          await this.apiFetchChecked('/api/wbp/batch', {
-            method: 'POST',
-            body: JSON.stringify(changedItems),
-          });
-        }
-        await this.apiFetchChecked('/api/sidb-history', {
+      const res = await this.enqueueBatchWrite(async () => {
+        const apiRes = await this.apiFetchChecked('/api/wbp/sidb-apply', {
           method: 'POST',
-          body: JSON.stringify(histItem),
+          body: JSON.stringify({
+            newWbp: normalizedNew,
+            updatedWbp: normalizedUpdated,
+            missingIds: params.missingIds,
+            history: params.history,
+          }),
         });
+        return (await apiRes.json()) as {
+          added?: number;
+          updated?: number;
+          flagged?: number;
+          archived?: number;
+          loggedRooms?: number;
+        };
       });
+      serverResult = {
+        added: res.added ?? normalizedNew.length,
+        updated: res.updated ?? normalizedUpdated.length,
+        flagged: res.flagged ?? 0,
+        archived: res.archived ?? 0,
+        loggedRooms: res.loggedRooms ?? 0,
+      };
+      this.lastKnownServerVersion = 0;
+      await this.syncFromDatabase();
+    } else {
+      normalizedNew.forEach((item) => this.wbpList.push(item));
+      normalizedUpdated.forEach((u) => {
+        const idx = this.wbpList.findIndex((w) => w.id === u.id);
+        if (idx !== -1) {
+          this.wbpList[idx] = { ...this.wbpList[idx], ...u };
+        }
+      });
+      const updatedIdSet = new Set(normalizedUpdated.map((u) => u.id));
+      let archived = 0;
+      params.missingIds.forEach((id) => {
+        if (updatedIdSet.has(id)) return;
+        const idx = this.wbpList.findIndex((w) => w.id === id);
+        if (idx !== -1 && !isWbpArchived(this.wbpList[idx])) {
+          this.wbpList[idx] = {
+            ...this.wbpList[idx],
+            status_arsip: 'arsip',
+            alasan_arsip: 'Bebas',
+            tanggal_arsip: witaDateStr,
+            catatan_arsip: `Otomatis: tidak ditemukan pada pembaruan SIDB "${params.history.nama_file}"`,
+            perlu_dicek: false,
+            sumber_update: 'SIDB',
+            terakhir_diperbarui: nowIso,
+          };
+          archived += 1;
+        }
+      });
+      serverResult.archived = archived;
+      this.sidbHistory.unshift({ ...params.history, id: 'sidb-' + Date.now() });
+      this.saveToLocalStorage();
+      this.notifyListeners();
     }
 
     this.logAudit(
       'Update SIDB',
-      `Sinkronisasi SIDB "${params.history.nama_file}": +${params.newWbp.length} baru, ${params.updatedWbp.length} diperbarui, ${params.missingIds.length} dicek`
+      `Sinkronisasi SIDB "${params.history.nama_file}": +${serverResult.added} baru (Kamar 11), ${serverResult.updated} diperbarui, ${serverResult.archived} otomatis arsip`
     );
+    return serverResult;
   }
 
   public async bulkImportWbp(items: WbpItem[], replaceAll = false) {
     const nowIso = new Date().toISOString();
     const normalizedItems = items.map((w) => {
-      const room = (w.kamar || w.kamar_sidb || '').trim();
+      const room = normalizeRoomText(w.kamar || w.kamar_sidb);
       return {
         ...w,
+        lama_pidana: normalizeSentenceDuration(w.lama_pidana),
         kamar: room,
+        kamar_sidb: normalizeRoomText(w.kamar_sidb || room),
         blok: determineBlokByKamar(room),
+        batch_bpjs: normalizeBatchBpjsName(w.batch_bpjs),
         sumber_update: w.sumber_update || 'Impor',
         terakhir_diperbarui: nowIso,
         dibuat_pada: w.dibuat_pada || nowIso,
       };
     });
 
+    const changedItems: WbpItem[] = [];
     if (replaceAll) {
       this.wbpList = normalizedItems;
     } else {
@@ -1228,9 +1671,17 @@ class DataStore {
             w.nama.trim().toLowerCase() === item.nama.trim().toLowerCase()
         );
         if (existingIdx !== -1) {
-          this.wbpList[existingIdx] = { ...this.wbpList[existingIdx], ...item };
+          const merged: WbpItem = {
+            ...this.wbpList[existingIdx],
+            ...item,
+            id: this.wbpList[existingIdx].id,
+            no: this.wbpList[existingIdx].no,
+          };
+          this.wbpList[existingIdx] = merged;
+          changedItems.push(merged);
         } else {
           this.wbpList.push(item);
+          changedItems.push(item);
         }
       }
     }
@@ -1238,15 +1689,17 @@ class DataStore {
     this.notifyListeners();
 
     if (typeof window !== 'undefined') {
-      const payload = [...this.wbpList];
+      const payload = replaceAll ? [...this.wbpList] : changedItems;
       await this.enqueueBatchWrite(async () => {
         if (replaceAll) {
           await this.apiFetchChecked('/api/wbp/all', { method: 'DELETE' });
         }
-        await this.apiFetchChecked('/api/wbp/batch', {
-          method: 'POST',
-          body: JSON.stringify(payload),
-        });
+        if (payload.length > 0) {
+          await this.apiFetchChecked('/api/wbp/batch', {
+            method: 'POST',
+            body: JSON.stringify(payload),
+          });
+        }
       });
     }
 
@@ -1254,6 +1707,60 @@ class DataStore {
       'Impor WBP',
       `Mengimpor ${items.length} WBP (${replaceAll ? 'Timpa Semua' : 'Tambah/Perbarui'})`
     );
+  }
+
+  public async bulkImportWbpSelective(params: {
+    newItems: WbpItem[];
+    updatedItems: WbpItem[];
+    summaryText?: string;
+  }): Promise<{ addedCount: number; updatedCount: number }> {
+    const nowIso = new Date().toISOString();
+    const normalizeRecord = (w: WbpItem): WbpItem => {
+      const room = normalizeRoomText(w.kamar || w.kamar_sidb);
+      return {
+        ...w,
+        lama_pidana: normalizeSentenceDuration(w.lama_pidana),
+        kamar: room,
+        kamar_sidb: normalizeRoomText(w.kamar_sidb || room),
+        blok: determineBlokByKamar(room),
+        batch_bpjs: normalizeBatchBpjsName(w.batch_bpjs),
+        terakhir_diperbarui: nowIso,
+        dibuat_pada: w.dibuat_pada || nowIso,
+      };
+    };
+
+    const normalizedNew = params.newItems.map(normalizeRecord);
+    const normalizedUpdated = params.updatedItems.map(normalizeRecord);
+
+    const updatedById = new Map<string, WbpItem>(normalizedUpdated.map((u) => [u.id, u]));
+    this.wbpList = this.wbpList.map((existing) => updatedById.get(existing.id) || existing);
+    for (const item of normalizedNew) {
+      this.wbpList.push(item);
+    }
+
+    this.saveToLocalStorage();
+    this.notifyListeners();
+
+    const changedPayload = [...normalizedUpdated, ...normalizedNew];
+    if (typeof window !== 'undefined' && changedPayload.length > 0) {
+      await this.enqueueBatchWrite(async () => {
+        await this.apiFetchChecked('/api/wbp/batch', {
+          method: 'POST',
+          body: JSON.stringify(changedPayload),
+        });
+      });
+    }
+
+    this.logAudit(
+      'Impor WBP Selektif',
+      params.summaryText ||
+        `Menambah ${normalizedNew.length} WBP baru & memperbarui selektif ${normalizedUpdated.length} WBP`
+    );
+
+    return {
+      addedCount: normalizedNew.length,
+      updatedCount: normalizedUpdated.length,
+    };
   }
 
   // Kunjungan Methods
@@ -1269,6 +1776,20 @@ class DataStore {
       return this.cachedCalcAll;
     }
 
+    const calculated = this.computeCalculatedVisits(this.kunjunganList, includeDeleted);
+
+    if (includeDeleted) {
+      this.cachedCalcAll = calculated;
+      this.cachedCalcAllVersion = this.version;
+    } else {
+      this.cachedCalcActive = calculated;
+      this.cachedCalcActiveVersion = this.version;
+    }
+
+    return calculated;
+  }
+
+  private computeCalculatedVisits(rawVisits: KunjunganItem[], includeDeleted = false): CalculatedKunjungan[] {
     const list = this.getWbpList();
     const wbpMap = new Map<string, WbpItem>();
     const wbpNikMap = new Map<string, WbpItem>();
@@ -1289,8 +1810,8 @@ class DataStore {
     const activeByNik = new Map<string, VisitMeta[]>();
     const activeByName = new Map<string, VisitMeta[]>();
 
-    for (let i = 0; i < this.kunjunganList.length; i++) {
-      const item = this.kunjunganList[i];
+    for (let i = 0; i < rawVisits.length; i++) {
+      const item = rawVisits[i];
       if (item.dihapus) continue;
       const meta: VisitMeta = {
         id: item.id,
@@ -1331,9 +1852,9 @@ class DataStore {
     const limitCount = this.pengaturan.batas_sering_berobat_kali || 7;
     const windowMs = limitDays * 24 * 60 * 60 * 1000;
 
-    const filtered = includeDeleted ? this.kunjunganList : this.kunjunganList.filter((k) => !k.dihapus);
+    const filtered = includeDeleted ? rawVisits : rawVisits.filter((k) => !k.dihapus);
 
-    const calculated = filtered.map((k) => {
+    return filtered.map((k) => {
       const cleanName = k.nama ? k.nama.trim().toLowerCase() : '';
       const cleanNik = k.nik ? k.nik.trim().toLowerCase() : '';
       let wbp = k.wbp_id ? wbpMap.get(k.wbp_id) : undefined;
@@ -1410,16 +1931,385 @@ class DataStore {
         wbp,
       };
     });
+  }
 
-    if (includeDeleted) {
-      this.cachedCalcAll = calculated;
-      this.cachedCalcAllVersion = this.version;
-    } else {
-      this.cachedCalcActive = calculated;
-      this.cachedCalcActiveVersion = this.version;
+  private extractYearFromTanggal(tanggal?: string): number | null {
+    if (!tanggal) return null;
+    const d = parseDate(tanggal);
+    if (d && !Number.isNaN(d.getTime())) {
+      return d.getFullYear();
+    }
+    const trimmed = tanggal.trim();
+    const parts = trimmed.split(/[/-]/);
+    if (parts.length === 3) {
+      const candidate = parts[0].length === 4 ? parseInt(parts[0], 10) : parseInt(parts[2], 10);
+      if (candidate >= 2000 && candidate <= 2100) return candidate;
+    }
+    return null;
+  }
+
+  public getArchiveYearSummaries(): ArchiveYearSummary[] {
+    const map = new Map<number, ArchiveYearSummary>();
+    const serverYears = new Set<number>();
+
+    for (const row of this.archiveYears) {
+      serverYears.add(row.year);
+      map.set(row.year, {
+        year: row.year,
+        activeCount: row.activeCount || 0,
+        archivedCount: row.archivedCount || 0,
+        deletedCount: row.deletedCount || 0,
+        mutasiActiveCount: row.mutasiActiveCount || 0,
+        mutasiArchivedCount: row.mutasiArchivedCount || 0,
+      });
     }
 
-    return calculated;
+    for (const k of this.kunjunganList) {
+      const year = (k.arsip ? k.arsip_tahun : null) ?? this.extractYearFromTanggal(k.tanggal);
+      if (!year) continue;
+      if (serverYears.has(year)) continue;
+      let entry = map.get(year);
+      if (!entry) {
+        entry = {
+          year,
+          activeCount: 0,
+          archivedCount: 0,
+          deletedCount: 0,
+          mutasiActiveCount: 0,
+          mutasiArchivedCount: 0,
+        };
+        map.set(year, entry);
+      }
+      if (k.arsip) {
+        entry.archivedCount += 1;
+      } else if (k.dihapus) {
+        entry.deletedCount += 1;
+      } else {
+        entry.activeCount += 1;
+      }
+    }
+
+    for (const m of this.stokMutasiList) {
+      const year = (m.arsip ? m.arsip_tahun : null) ?? this.extractYearFromTanggal(m.tanggal);
+      if (!year) continue;
+      if (serverYears.has(year)) continue;
+      let entry = map.get(year);
+      if (!entry) {
+        entry = {
+          year,
+          activeCount: 0,
+          archivedCount: 0,
+          deletedCount: 0,
+          mutasiActiveCount: 0,
+          mutasiArchivedCount: 0,
+        };
+        map.set(year, entry);
+      }
+      if (m.arsip) {
+        entry.mutasiArchivedCount = (entry.mutasiArchivedCount || 0) + 1;
+      } else {
+        entry.mutasiActiveCount = (entry.mutasiActiveCount || 0) + 1;
+      }
+    }
+
+    return Array.from(map.values()).sort((a, b) => b.year - a.year);
+  }
+
+  public hasArchivedDataForYear(year: number): boolean {
+    return this.archiveYears.some(
+      (y) => y.year === year && (y.archivedCount > 0 || (y.mutasiArchivedCount ?? 0) > 0)
+    );
+  }
+
+  public isArchiveYearLoaded(year: number): boolean {
+    return this.archivedYearCache.has(year);
+  }
+
+  public async fetchArchiveYears(): Promise<ArchiveYearSummary[]> {
+    if (typeof window !== 'undefined' && getAuthToken()) {
+      try {
+        const res = await this.apiFetch('/api/archive/years');
+        if (res.ok) {
+          const data = await res.json();
+          if (Array.isArray(data?.years)) {
+            this.archiveYears = data.years;
+            this.notifyListeners();
+          }
+        }
+      } catch {
+        // ignore offline errors
+      }
+    }
+    return this.getArchiveYearSummaries();
+  }
+
+  public async fetchArchiveYearPackage(year: number): Promise<{
+    year: number;
+    exported_at: string;
+    kunjungan: KunjunganItem[];
+    resep_obat: ResepObatItem[];
+    stok_obat_mutasi: StokMutasiItem[];
+    master_obat: MasterObatItem[];
+  }> {
+    if (typeof window !== 'undefined' && getAuthToken()) {
+      const res = await this.apiFetchChecked(`/api/archive/year/${year}?package=1`);
+      const data = await res.json();
+      return {
+        year: Number(data?.year || year),
+        exported_at: String(data?.exported_at || new Date().toISOString()),
+        kunjungan: Array.isArray(data?.kunjungan) ? data.kunjungan : [],
+        resep_obat: Array.isArray(data?.resep_obat) ? data.resep_obat : [],
+        stok_obat_mutasi: Array.isArray(data?.stok_obat_mutasi) ? data.stok_obat_mutasi : [],
+        master_obat: Array.isArray(data?.master_obat) ? data.master_obat : this.masterObatList,
+      };
+    }
+    const kunjunganInYear = this.kunjunganList.filter(
+      (k) => !k.dihapus && ((k.arsip ? k.arsip_tahun : null) ?? this.extractYearFromTanggal(k.tanggal)) === year
+    );
+    const idSet = new Set(kunjunganInYear.map((k) => k.id));
+    const resepInYear = this.resepObatList.filter((r) => idSet.has(r.kunjungan_id));
+    const mutasiInYear = this.stokMutasiList.filter(
+      (m) => ((m.arsip ? m.arsip_tahun : null) ?? this.extractYearFromTanggal(m.tanggal)) === year
+    );
+    return {
+      year,
+      exported_at: new Date().toISOString(),
+      kunjungan: kunjunganInYear,
+      resep_obat: resepInYear,
+      stok_obat_mutasi: mutasiInYear,
+      master_obat: this.masterObatList,
+    };
+  }
+
+  public hydrateArchiveYearCache(
+    year: number,
+    rawKunjungan: KunjunganItem[],
+    resepObat: ResepObatItem[],
+    rawMutasi: StokMutasiItem[] = []
+  ): void {
+    const kunjungan: KunjunganItem[] = rawKunjungan.map((k) => ({
+      ...k,
+      tanggal: normalizeDateIndo(k.tanggal),
+      jam_kunjungan: normalizeJamKunjungan(k.jam_kunjungan) || undefined,
+    }));
+    const stok_obat_mutasi: StokMutasiItem[] = rawMutasi.map((m) => ({
+      ...m,
+      tanggal: normalizeDateIndo(m.tanggal),
+    }));
+    this.archivedYearCache.set(year, { kunjungan, resep_obat: resepObat, stok_obat_mutasi });
+    for (const r of resepObat) {
+      this.archivedResepById.set(r.id, r);
+    }
+    this.notifyListeners();
+  }
+
+  public async ensureArchiveYearLoaded(year: number): Promise<boolean> {
+    if (!this.hasArchivedDataForYear(year)) return true;
+    if (this.archivedYearCache.has(year)) return true;
+    const inflight = this.archivedYearPromises.get(year);
+    if (inflight) return inflight;
+
+    const promise = (async () => {
+      try {
+        if (typeof window === 'undefined' || !getAuthToken()) return false;
+        const res = await this.apiFetch(`/api/archive/year/${year}`);
+        if (!res.ok) return false;
+        const data = await res.json();
+        const rawKunjungan: KunjunganItem[] = Array.isArray(data?.kunjungan) ? data.kunjungan : [];
+        const resep_obat: ResepObatItem[] = Array.isArray(data?.resep_obat) ? data.resep_obat : [];
+        const stok_obat_mutasi: StokMutasiItem[] = Array.isArray(data?.stok_obat_mutasi)
+          ? data.stok_obat_mutasi
+          : [];
+
+        this.hydrateArchiveYearCache(year, rawKunjungan, resep_obat, stok_obat_mutasi);
+        return true;
+      } catch {
+        return false;
+      } finally {
+        this.archivedYearPromises.delete(year);
+      }
+    })();
+
+    this.archivedYearPromises.set(year, promise);
+    return promise;
+  }
+
+  public async archiveYear(
+    year: number,
+    scope: 'all' | 'kunjungan' | 'mutasi' = 'all'
+  ): Promise<{ success: boolean; archivedCount: number; archivedMutasiCount: number; message?: string }> {
+    return this.enqueueBatchWrite(async () => {
+      try {
+        const res = await this.apiFetchChecked(`/api/archive/year/${year}`, {
+          method: 'POST',
+          body: JSON.stringify({ scope }),
+        });
+        const data = await res.json();
+        const archivedCount = Number(data?.archivedCount || 0);
+        const archivedMutasiCount = Number(data?.archivedMutasiCount || 0);
+        if (Array.isArray(data?.years)) {
+          this.archiveYears = data.years;
+        }
+        if (scope === 'all' || scope === 'kunjungan') {
+          const removedIds = new Set<string>();
+          this.kunjunganList = this.kunjunganList.filter((k) => {
+            const kYear = this.extractYearFromTanggal(k.tanggal);
+            if (kYear === year) {
+              removedIds.add(k.id);
+              return false;
+            }
+            return true;
+          });
+          if (removedIds.size > 0) {
+            this.resepObatList = this.resepObatList.filter((r) => !removedIds.has(r.kunjungan_id));
+          }
+        }
+        if (scope === 'all' || scope === 'mutasi') {
+          this.stokMutasiList = this.stokMutasiList.filter((m) => {
+            const mYear = this.extractYearFromTanggal(m.tanggal);
+            return mYear !== year;
+          });
+        }
+        this.archivedYearCache.delete(year);
+        this.archivedYearPromises.delete(year);
+        this.saveToLocalStorage();
+        this.notifyListeners();
+        this.logAudit(
+          'Arsipkan Data Tahun',
+          `Mengarsipkan ${archivedCount} kunjungan & ${archivedMutasiCount} mutasi stok tahun ${year}`
+        );
+        return { success: true, archivedCount, archivedMutasiCount };
+      } catch (err: any) {
+        return {
+          success: false,
+          archivedCount: 0,
+          archivedMutasiCount: 0,
+          message: err?.message || `Gagal mengarsipkan data tahun ${year}.`,
+        };
+      }
+    });
+  }
+
+  public async restoreArchiveYear(
+    year: number,
+    scope: 'all' | 'kunjungan' | 'mutasi' = 'all'
+  ): Promise<{ success: boolean; restoredCount: number; restoredMutasiCount: number; message?: string }> {
+    return this.enqueueBatchWrite(async () => {
+      try {
+        const res = await this.apiFetchChecked(`/api/archive/year/${year}/restore`, {
+          method: 'POST',
+          body: JSON.stringify({ scope }),
+        });
+        const data = await res.json();
+        const restoredCount = Number(data?.restoredCount || 0);
+        const restoredMutasiCount = Number(data?.restoredMutasiCount || 0);
+        if (Array.isArray(data?.years)) {
+          this.archiveYears = data.years;
+        }
+        this.archivedYearCache.delete(year);
+        this.archivedYearPromises.delete(year);
+        this.logAudit(
+          'Pulihkan Arsip Tahun',
+          `Memulihkan ${restoredCount} kunjungan & ${restoredMutasiCount} mutasi stok arsip tahun ${year} ke data aktif`
+        );
+        return { success: true, restoredCount, restoredMutasiCount };
+      } catch (err: any) {
+        return {
+          success: false,
+          restoredCount: 0,
+          restoredMutasiCount: 0,
+          message: err?.message || `Gagal memulihkan arsip tahun ${year}.`,
+        };
+      }
+    }).then(async (result) => {
+      if (result.success) {
+        await this.syncFromDatabase();
+      }
+      return result;
+    });
+  }
+
+  public getCalculatedKunjunganForYears(years: number[], includeDeleted = false): CalculatedKunjungan[] {
+    const extraRaw: KunjunganItem[] = [];
+    const seenIds = new Set(this.kunjunganList.map((k) => k.id));
+    for (const year of years) {
+      const cached = this.archivedYearCache.get(year);
+      if (!cached) continue;
+      for (const k of cached.kunjungan) {
+        if (!seenIds.has(k.id)) {
+          seenIds.add(k.id);
+          extraRaw.push(k);
+        }
+      }
+    }
+    if (extraRaw.length === 0) {
+      return this.getCalculatedKunjungan(includeDeleted);
+    }
+    return this.computeCalculatedVisits([...this.kunjunganList, ...extraRaw], includeDeleted);
+  }
+
+  public getResepObatListForYears(years: number[]): ResepObatItem[] {
+    const base = this.getResepObatList();
+    const extraRaw: ResepObatItem[] = [];
+    const seenIds = new Set(base.map((r) => r.id));
+    for (const year of years) {
+      const cached = this.archivedYearCache.get(year);
+      if (!cached) continue;
+      for (const r of cached.resep_obat) {
+        if (!seenIds.has(r.id)) {
+          seenIds.add(r.id);
+          extraRaw.push(r);
+        }
+      }
+    }
+    if (extraRaw.length === 0) return base;
+    return [...base, ...this.enrichResepItems(extraRaw)];
+  }
+
+  public async fetchPatientArchivedRecords(patient: {
+    id?: string;
+    nik?: string;
+    nama?: string;
+  }): Promise<{ kunjungan: CalculatedKunjungan[]; resep_obat: ResepObatItem[] }> {
+    if (typeof window === 'undefined' || !getAuthToken()) {
+      return { kunjungan: [], resep_obat: [] };
+    }
+    try {
+      const params = new URLSearchParams();
+      if (patient.id) params.set('wbpId', patient.id);
+      if (patient.nik) params.set('nik', patient.nik);
+      if (patient.nama) params.set('nama', patient.nama);
+      const res = await this.apiFetch(`/api/archive/patient?${params.toString()}`);
+      if (!res.ok) return { kunjungan: [], resep_obat: [] };
+      const data = await res.json();
+      const rawKunjungan: KunjunganItem[] = Array.isArray(data?.kunjungan)
+        ? data.kunjungan.map((k: KunjunganItem) => ({
+            ...k,
+            tanggal: normalizeDateIndo(k.tanggal),
+            jam_kunjungan: normalizeJamKunjungan(k.jam_kunjungan) || undefined,
+          }))
+        : [];
+      const rawResep: ResepObatItem[] = Array.isArray(data?.resep_obat) ? data.resep_obat : [];
+
+      for (const r of rawResep) {
+        this.archivedResepById.set(r.id, r);
+      }
+
+      const activeIds = new Set(this.kunjunganList.map((k) => k.id));
+      const archivedOnly = rawKunjungan.filter((k) => !activeIds.has(k.id));
+      if (archivedOnly.length === 0) {
+        return { kunjungan: [], resep_obat: this.enrichResepItems(rawResep) };
+      }
+
+      const calculatedAll = this.computeCalculatedVisits([...this.kunjunganList, ...archivedOnly], false);
+      const archivedIdSet = new Set(archivedOnly.map((k) => k.id));
+      return {
+        kunjungan: calculatedAll.filter((k) => archivedIdSet.has(k.id)),
+        resep_obat: this.enrichResepItems(rawResep),
+      };
+    } catch {
+      return { kunjungan: [], resep_obat: [] };
+    }
   }
 
   private getRefLookupMap() {
@@ -1498,21 +2388,18 @@ class DataStore {
   public addKunjungan(k: Omit<KunjunganItem, 'id' | 'dibuat_pada' | 'dihapus'>): KunjunganItem {
     const newId = 'k-' + Date.now() + '-' + Math.random().toString(36).substring(2, 7);
     const matchedWbp = this.resolveMatchingWbp(k.wbp_id, k.nik, k.nama);
+    const now = new Date();
+    const autoJam = normalizeJamKunjungan(k.jam_kunjungan) || getWitaTimeHHmm(now);
     const item: KunjunganItem = {
       ...k,
+      jam_kunjungan: autoJam,
       wbp_id: matchedWbp ? matchedWbp.id : k.wbp_id || '',
       nik: (k.nik || matchedWbp?.nik || '').trim(),
       id: newId,
       dihapus: false,
-      dibuat_pada: new Date().toISOString(),
+      dibuat_pada: now.toISOString(),
     };
     this.kunjunganList.unshift(item);
-
-    const cleanKamar = (k.kamar || '').trim();
-    if (cleanKamar && matchedWbp) {
-      const autoBlok = determineBlokByKamar(cleanKamar);
-      this.updateWbp(matchedWbp.id, { kamar: cleanKamar, blok: autoBlok });
-    }
 
     this.saveToLocalStorage();
     this.notifyListeners();
@@ -1526,29 +2413,47 @@ class DataStore {
       );
     }
 
-    this.logAudit('Tambah Kunjungan', `Kunjungan pasien: ${k.nama} pada tanggal ${k.tanggal}`);
+    this.logAudit(
+      'Tambah Kunjungan',
+      `Kunjungan pasien: ${k.nama} pada tanggal ${k.tanggal} (${autoJam} WITA)`
+    );
     return item;
   }
 
   public updateKunjungan(id: string, updates: Partial<KunjunganItem>): KunjunganItem | null {
     const idx = this.kunjunganList.findIndex((k) => k.id === id);
     if (idx === -1) return null;
+    const existing = this.kunjunganList[idx];
+    const preservedJam =
+      updates.jam_kunjungan !== undefined
+        ? normalizeJamKunjungan(updates.jam_kunjungan) || undefined
+        : normalizeJamKunjungan(existing.jam_kunjungan) || undefined;
     const merged = {
-      ...this.kunjunganList[idx],
+      ...existing,
       ...updates,
+      jam_kunjungan: preservedJam,
     };
-    const matchedWbp = this.resolveMatchingWbp(merged.wbp_id, merged.nik, merged.nama);
+    const isClearedWbp = updates.wbp_id === '';
+    const isNameChangedWithoutNik =
+      updates.nama !== undefined &&
+      updates.nama.trim().toLowerCase() !== (existing.nama || '').trim().toLowerCase() &&
+      updates.nik === undefined;
+    const candidateNik =
+      updates.nik !== undefined
+        ? updates.nik
+        : isClearedWbp || isNameChangedWithoutNik
+          ? ''
+          : existing.nik || '';
+    const matchedWbp = isClearedWbp
+      ? undefined
+      : this.resolveMatchingWbp(merged.wbp_id, candidateNik, merged.nama);
+    const nextNik = (matchedWbp ? updates.nik ?? matchedWbp.nik ?? '' : candidateNik).trim();
     this.kunjunganList[idx] = {
       ...merged,
-      wbp_id: matchedWbp ? matchedWbp.id : merged.wbp_id || '',
-      nik: (merged.nik || matchedWbp?.nik || '').trim(),
+      wbp_id: matchedWbp ? matchedWbp.id : isClearedWbp ? '' : merged.wbp_id || '',
+      nik: nextNik,
       diubah_pada: new Date().toISOString(),
     };
-    if (updates.kamar !== undefined && matchedWbp) {
-      const cleanKamar = updates.kamar.trim();
-      const autoBlok = determineBlokByKamar(cleanKamar);
-      this.updateWbp(matchedWbp.id, { kamar: cleanKamar, blok: autoBlok });
-    }
     this.saveToLocalStorage();
     this.notifyListeners();
 
@@ -1569,9 +2474,47 @@ class DataStore {
   public softDeleteKunjungan(id: string): boolean {
     const idx = this.kunjunganList.findIndex((k) => k.id === id);
     if (idx === -1) return false;
+    const nowIso = new Date().toISOString();
+    const wasDeleted = Boolean(this.kunjunganList[idx].dihapus);
     this.kunjunganList[idx].dihapus = true;
-    this.kunjunganList[idx].diubah_pada = new Date().toISOString();
-    this.saveToLocalStorage();
+    this.kunjunganList[idx].diubah_pada = nowIso;
+
+    if (!wasDeleted) {
+      const visitResep = this.resepObatList.filter((r) => r.kunjungan_id === id);
+      for (const r of visitResep) {
+        if (r.potong_stok === false) continue;
+        const obat = this.masterObatList.find((o) => o.id === r.obat_id);
+        if (obat) {
+          const baseQty = convertResepQtyToBaseStock({
+            jumlahDiberikan: r.jumlah_diberikan || 0,
+            satuanPemberian: r.satuan_pemberian,
+            potongStok: r.potong_stok,
+            isiPerVialMl: obat.isi_per_vial_ml,
+            satuanTerkecil: obat.satuan_terkecil,
+          });
+          obat.stok_saat_ini = roundQty((obat.stok_saat_ini ?? 0) + baseQty, 6);
+        }
+      }
+    }
+
+    const linkedObs = this.observasiList.filter((o) => o.kunjungan_id === id && !o.dihapus);
+    if (linkedObs.length > 0) {
+      const linkedObsIds = new Set(linkedObs.map((o) => o.id));
+      for (const obs of linkedObs) {
+        obs.dihapus = true;
+        obs.diubah_pada = nowIso;
+      }
+      const linkedLogs = this.observasiLogsList.filter((l) => linkedObsIds.has(l.observasi_id));
+      for (const log of linkedLogs) {
+        this.adjustStockForObservasiLog(log, 1);
+      }
+    }
+
+    this.saveToLocalStorage([
+      STORAGE_KEYS.KUNJUNGAN,
+      STORAGE_KEYS.OBSERVASI,
+      STORAGE_KEYS.MASTER_OBAT,
+    ]);
     this.notifyListeners();
 
     if (typeof window !== 'undefined') {
@@ -1590,9 +2533,47 @@ class DataStore {
   public restoreKunjungan(id: string): boolean {
     const idx = this.kunjunganList.findIndex((k) => k.id === id);
     if (idx === -1) return false;
+    const nowIso = new Date().toISOString();
+    const wasDeleted = Boolean(this.kunjunganList[idx].dihapus);
     this.kunjunganList[idx].dihapus = false;
-    this.kunjunganList[idx].diubah_pada = new Date().toISOString();
-    this.saveToLocalStorage();
+    this.kunjunganList[idx].diubah_pada = nowIso;
+
+    if (wasDeleted) {
+      const visitResep = this.resepObatList.filter((r) => r.kunjungan_id === id);
+      for (const r of visitResep) {
+        if (r.potong_stok === false) continue;
+        const obat = this.masterObatList.find((o) => o.id === r.obat_id);
+        if (obat) {
+          const baseQty = convertResepQtyToBaseStock({
+            jumlahDiberikan: r.jumlah_diberikan || 0,
+            satuanPemberian: r.satuan_pemberian,
+            potongStok: r.potong_stok,
+            isiPerVialMl: obat.isi_per_vial_ml,
+            satuanTerkecil: obat.satuan_terkecil,
+          });
+          obat.stok_saat_ini = roundQty((obat.stok_saat_ini ?? 0) - baseQty, 6);
+        }
+      }
+
+      const linkedObs = this.observasiList.filter((o) => o.kunjungan_id === id && Boolean(o.dihapus));
+      if (linkedObs.length > 0) {
+        const linkedObsIds = new Set(linkedObs.map((o) => o.id));
+        for (const obs of linkedObs) {
+          obs.dihapus = false;
+          obs.diubah_pada = nowIso;
+        }
+        const linkedLogs = this.observasiLogsList.filter((l) => linkedObsIds.has(l.observasi_id));
+        for (const log of linkedLogs) {
+          this.adjustStockForObservasiLog(log, -1);
+        }
+      }
+    }
+
+    this.saveToLocalStorage([
+      STORAGE_KEYS.KUNJUNGAN,
+      STORAGE_KEYS.OBSERVASI,
+      STORAGE_KEYS.MASTER_OBAT,
+    ]);
     this.notifyListeners();
 
     if (typeof window !== 'undefined') {
@@ -1610,9 +2591,49 @@ class DataStore {
   public permanentDeleteKunjungan(id: string): boolean {
     const idx = this.kunjunganList.findIndex((k) => k.id === id);
     if (idx === -1) return false;
+    const wasDeleted = Boolean(this.kunjunganList[idx].dihapus);
+    const visitResep = this.resepObatList.filter((r) => r.kunjungan_id === id);
+    if (!wasDeleted) {
+      for (const r of visitResep) {
+        if (r.potong_stok === false) continue;
+        const obat = this.masterObatList.find((o) => o.id === r.obat_id);
+        if (obat) {
+          const baseQty = convertResepQtyToBaseStock({
+            jumlahDiberikan: r.jumlah_diberikan || 0,
+            satuanPemberian: r.satuan_pemberian,
+            potongStok: r.potong_stok,
+            isiPerVialMl: obat.isi_per_vial_ml,
+            satuanTerkecil: obat.satuan_terkecil,
+          });
+          obat.stok_saat_ini = roundQty((obat.stok_saat_ini ?? 0) + baseQty, 6);
+        }
+      }
+    }
+
+    const linkedObs = this.observasiList.filter((o) => o.kunjungan_id === id);
+    if (linkedObs.length > 0) {
+      const activeLinkedObsIds = new Set(linkedObs.filter((o) => !o.dihapus).map((o) => o.id));
+      for (const log of this.observasiLogsList) {
+        if (activeLinkedObsIds.has(log.observasi_id)) {
+          this.adjustStockForObservasiLog(log, 1);
+        }
+      }
+      const allLinkedIds = new Set(linkedObs.map((o) => o.id));
+      this.observasiLogsList = this.observasiLogsList.filter(
+        (l) => !allLinkedIds.has(l.observasi_id)
+      );
+      this.observasiList = this.observasiList.filter((o) => !allLinkedIds.has(o.id));
+    }
+
     const item = this.kunjunganList.splice(idx, 1)[0];
     this.resepObatList = this.resepObatList.filter((r) => r.kunjungan_id !== id);
-    this.saveToLocalStorage();
+    this.saveToLocalStorage([
+      STORAGE_KEYS.KUNJUNGAN,
+      STORAGE_KEYS.RESEP_OBAT,
+      STORAGE_KEYS.OBSERVASI,
+      STORAGE_KEYS.OBSERVASI_LOGS,
+      STORAGE_KEYS.MASTER_OBAT,
+    ]);
     this.notifyListeners();
 
     if (typeof window !== 'undefined') {
@@ -1631,6 +2652,7 @@ class DataStore {
     const normalized = items.map((item) => ({
       ...item,
       tanggal: normalizeDateIndo(item.tanggal),
+      jam_kunjungan: normalizeJamKunjungan(item.jam_kunjungan) || undefined,
       dihapus: false,
       dibuat_pada: item.dibuat_pada || new Date().toISOString(),
     }));
@@ -1643,30 +2665,27 @@ class DataStore {
       }
     }
 
-    const updatedWbps: WbpItem[] = [];
+    const updatedWbpMap = new Map<string, WbpItem>();
     normalized.forEach((k) => {
-      const cleanRoom = (k.kamar || '').trim();
+      const cleanRoom = normalizeRoomText(k.kamar || '');
       if (cleanRoom) {
         const autoBlok = determineBlokByKamar(cleanRoom);
+        let wbpIdx = -1;
         if (k.wbp_id) {
-          const wbpIdx = this.wbpList.findIndex((w) => w.id === k.wbp_id);
-          if (wbpIdx !== -1) {
-            this.wbpList[wbpIdx].kamar = cleanRoom;
-            this.wbpList[wbpIdx].blok = autoBlok;
-            updatedWbps.push(this.wbpList[wbpIdx]);
-          }
+          wbpIdx = this.wbpList.findIndex((w) => w.id === k.wbp_id);
         } else if (k.nama) {
-          const wbpIdx = this.wbpList.findIndex(
+          wbpIdx = this.wbpList.findIndex(
             (w) => w.nama.trim().toLowerCase() === k.nama.trim().toLowerCase()
           );
-          if (wbpIdx !== -1) {
-            this.wbpList[wbpIdx].kamar = cleanRoom;
-            this.wbpList[wbpIdx].blok = autoBlok;
-            updatedWbps.push(this.wbpList[wbpIdx]);
-          }
+        }
+        if (wbpIdx !== -1) {
+          this.wbpList[wbpIdx].kamar = cleanRoom;
+          this.wbpList[wbpIdx].blok = autoBlok;
+          updatedWbpMap.set(this.wbpList[wbpIdx].id, this.wbpList[wbpIdx]);
         }
       }
     });
+    const updatedWbps = Array.from(updatedWbpMap.values());
 
     this.saveToLocalStorage();
     this.notifyListeners();
@@ -1696,14 +2715,48 @@ class DataStore {
   }
 
   public async clearAllKunjungan(): Promise<void> {
+    const activeVisitIds = new Set(
+      this.kunjunganList.filter((k) => !k.dihapus).map((k) => k.id)
+    );
+    for (const r of this.resepObatList) {
+      if (!activeVisitIds.has(r.kunjungan_id) || r.potong_stok === false) continue;
+      const obat = this.masterObatList.find((o) => o.id === r.obat_id);
+      if (obat) {
+        const baseQty = convertResepQtyToBaseStock({
+          jumlahDiberikan: r.jumlah_diberikan || 0,
+          satuanPemberian: r.satuan_pemberian,
+          potongStok: r.potong_stok,
+          isiPerVialMl: obat.isi_per_vial_ml,
+          satuanTerkecil: obat.satuan_terkecil,
+        });
+        obat.stok_saat_ini = roundQty((obat.stok_saat_ini ?? 0) + baseQty, 6);
+      }
+    }
+
+    const linkedObs = this.observasiList.filter((o) => Boolean(o.kunjungan_id && o.kunjungan_id.trim()));
+    if (linkedObs.length > 0) {
+      const activeLinkedObsIds = new Set(linkedObs.filter((o) => !o.dihapus).map((o) => o.id));
+      for (const log of this.observasiLogsList) {
+        if (activeLinkedObsIds.has(log.observasi_id)) {
+          this.adjustStockForObservasiLog(log, 1);
+        }
+      }
+      const linkedObsIds = new Set(linkedObs.map((o) => o.id));
+      this.observasiLogsList = this.observasiLogsList.filter(
+        (l) => !linkedObsIds.has(l.observasi_id)
+      );
+      this.observasiList = this.observasiList.filter((o) => !linkedObsIds.has(o.id));
+    }
     this.kunjunganList = [];
     this.resepObatList = [];
+    this.archivedYearCache.clear();
     this.saveToLocalStorage();
     this.notifyListeners();
     if (typeof window !== 'undefined') {
       await this.enqueueBatchWrite(async () => {
         await this.apiFetchChecked('/api/kunjungan/all', { method: 'DELETE' });
       });
+      void this.fetchArchiveYears();
     }
     this.logAudit('Hapus Semua Kunjungan', 'Mengosongkan seluruh data kunjungan berobat');
   }
@@ -1712,14 +2765,62 @@ class DataStore {
     this.wbpList = [];
     this.kunjunganList = [];
     this.resepObatList = [];
+    this.observasiList = [];
+    this.observasiLogsList = [];
+    this.archivedYearCache.clear();
     this.saveToLocalStorage();
     this.notifyListeners();
     if (typeof window !== 'undefined') {
       await this.enqueueBatchWrite(async () => {
         await this.apiFetchChecked('/api/wbp/all', { method: 'DELETE' });
       });
+      void this.fetchArchiveYears();
     }
     this.logAudit('Hapus Semua WBP', 'Mengosongkan seluruh direktori WBP dan data kunjungan terkait');
+  }
+
+  public async clearStokMutasi(resetStockToZero = false): Promise<void> {
+    this.stokMutasiList = [];
+    if (resetStockToZero) {
+      this.masterObatList = this.masterObatList.map((o) => ({ ...o, stok_saat_ini: 0 }));
+    }
+    this.saveToLocalStorage();
+    this.notifyListeners();
+    if (typeof window !== 'undefined') {
+      await this.enqueueBatchWrite(async () => {
+        await this.apiFetchChecked(
+          `/api/farmasi/mutasi?resetStock=${resetStockToZero ? 'true' : 'false'}`,
+          { method: 'DELETE' }
+        );
+      });
+      void this.fetchArchiveYears();
+    }
+    this.logAudit(
+      'Hapus Mutasi Stok',
+      resetStockToZero
+        ? 'Mengosongkan riwayat mutasi stok & opname serta menyetel ulang saldo obat ke 0'
+        : 'Mengosongkan riwayat mutasi stok & opname (saldo master obat tetap)'
+    );
+  }
+
+  public async clearAllFarmasi(): Promise<void> {
+    this.masterObatList = [];
+    this.resepObatList = [];
+    this.stokMutasiList = [];
+    this.archivedResepById.clear();
+    this.archivedYearCache.clear();
+    this.saveToLocalStorage();
+    this.notifyListeners();
+    if (typeof window !== 'undefined') {
+      await this.enqueueBatchWrite(async () => {
+        await this.apiFetchChecked('/api/farmasi/all', { method: 'DELETE' });
+      });
+      void this.fetchArchiveYears();
+    }
+    this.logAudit(
+      'Hapus Semua Data Farmasi',
+      'Mengosongkan seluruh Master Obat, Resep Obat, dan Riwayat Mutasi Stok'
+    );
   }
 
   public async resetAllData(): Promise<void> {
@@ -1735,6 +2836,22 @@ class DataStore {
     this.auditLogs = [];
     this.masterObatList = INITIAL_MASTER_OBAT;
     this.resepObatList = [];
+    this.stokMutasiList = [];
+    this.observasiList = [];
+    this.observasiLogsList = [];
+    this.archiveYears = [];
+    this.archivedYearCache.clear();
+    this.archivedResepById.clear();
+    if (typeof window !== 'undefined') {
+      try {
+        localStorage.removeItem('klinik_dompu_laporan_fields_v1');
+        localStorage.removeItem('klinik_dompu_signature_defaults_v1');
+        window.dispatchEvent(new CustomEvent('klinik:laporan-fields-updated'));
+        window.dispatchEvent(new CustomEvent('klinik:signature-defaults-updated'));
+      } catch {
+        // ignore storage errors
+      }
+    }
     this.saveToLocalStorage();
     this.notifyListeners();
     if (typeof window !== 'undefined') {
@@ -1865,13 +2982,17 @@ class DataStore {
   public updatePenyakit(id: string, updates: Partial<PenyakitItem>): PenyakitItem | null {
     const idx = this.penyakitList.findIndex((p) => p.id === id);
     if (idx === -1) return null;
+    const prevName = this.penyakitList[idx].penyakit.trim();
+    const prevNameLower = prevName.toLowerCase();
     this.penyakitList[idx] = { ...this.penyakitList[idx], ...updates };
+    const nextName = this.penyakitList[idx].penyakit.trim();
+    const isRenamed = Boolean(nextName && nextName.toLowerCase() !== prevNameLower);
 
-    if (updates.jenis) {
-      const diseaseName = this.penyakitList[idx].penyakit.toLowerCase();
+    if (updates.jenis || isRenamed) {
       this.referensiList.forEach((r) => {
-        if (r.masuk_penyakit.toLowerCase() === diseaseName) {
-          r.jenis = updates.jenis!;
+        if ((r.masuk_penyakit || '').trim().toLowerCase() === prevNameLower) {
+          if (isRenamed) r.masuk_penyakit = nextName;
+          if (updates.jenis) r.jenis = updates.jenis;
         }
       });
     }
@@ -2024,21 +3145,31 @@ class DataStore {
   }
 
   public async bulkImportMasterObat(items: Omit<MasterObatItem, 'id'>[], replaceAll = false) {
-    const newItems: MasterObatItem[] = items.map((item, idx) => ({
-      ...item,
-      id: (item as any).id || `obat-imp-${Date.now()}-${idx}-${Math.random().toString(36).substring(2, 6)}`,
-      nama: String(item.nama || '').trim(),
-      kekuatan: String(item.kekuatan || '').trim(),
-      satuan_terkecil: String(item.satuan_terkecil || 'tablet').trim().toLowerCase(),
-      isi_per_kotak: Math.max(1, Math.round(Number(item.isi_per_kotak || 1))),
-      isi_per_strip: Math.max(0, Math.round(Number(item.isi_per_strip || 0))),
-      aktif: item.aktif ?? true,
-      dibuat_pada: item.dibuat_pada || new Date().toISOString(),
-    }));
+    const newItems: MasterObatItem[] = items.map((item, idx) => {
+      const cleanName = String(item.nama || '').trim();
+      const cleanKekuatan = String(item.kekuatan || '').trim();
+      const cleanSatuan = String(item.satuan_terkecil || 'tablet').trim().toLowerCase();
+      return normalizeMasterObatRecord({
+        ...item,
+        id: (item as any).id || `obat-imp-${Date.now()}-${idx}-${Math.random().toString(36).substring(2, 6)}`,
+        nama: cleanName,
+        kekuatan: cleanKekuatan,
+        satuan_terkecil: cleanSatuan,
+        isi_per_kotak: Math.max(1, Math.round(Number(item.isi_per_kotak || 1))),
+        isi_per_strip: Math.max(0, Math.round(Number(item.isi_per_strip || 0))),
+        mode_pemakaian:
+          item.mode_pemakaian ||
+          inferModePemakaianFromFields(cleanName, cleanSatuan, cleanKekuatan),
+        aktif: item.aktif ?? true,
+        dibuat_pada: item.dibuat_pada || new Date().toISOString(),
+      });
+    });
 
     if (replaceAll) {
       this.masterObatList = newItems;
       this.resepObatList = [];
+      this.stokMutasiList = [];
+      this.archivedResepById.clear();
     } else {
       const keyOf = (o: { nama: string; kekuatan: string }) =>
         `${o.nama.trim().toLowerCase().replace(/\s+/g, ' ')}_${o.kekuatan.trim().toLowerCase().replace(/\s+/g, ' ')}`;
@@ -2085,7 +3216,13 @@ class DataStore {
   }
 
   public updatePengaturan(updates: Partial<PengaturanApp>): Promise<boolean> {
-    const next = { ...this.pengaturan, ...updates };
+    const next = {
+      ...this.pengaturan,
+      ...updates,
+      ...(updates.batches !== undefined
+        ? { batches: normalizeBatchConfigs(updates.batches) }
+        : { batches: normalizeBatchConfigs(this.pengaturan.batches) }),
+    };
     const { password_hash: _omitHash, ...safeSnapshot } = next;
     this.pengaturan = next;
     this.saveToLocalStorage();
@@ -2163,7 +3300,7 @@ class DataStore {
   // Comprehensive Full Backup Export & Restore (All Entities + Settings + Logs + Preferences)
   private readLocalPreferences() {
     if (typeof window === 'undefined') {
-      return { theme: 'light', signature_defaults: null as any };
+      return { theme: 'light', signature_defaults: null as any, laporan_fields: null as any };
     }
     const theme = localStorage.getItem(STORAGE_KEYS.THEME) || 'light';
     let signature_defaults: any = null;
@@ -2173,26 +3310,40 @@ class DataStore {
     } catch {
       signature_defaults = null;
     }
-    return { theme, signature_defaults };
+    let laporan_fields: any = null;
+    try {
+      const rawLap = localStorage.getItem('klinik_dompu_laporan_fields_v1');
+      if (rawLap) laporan_fields = JSON.parse(rawLap);
+    } catch {
+      laporan_fields = null;
+    }
+    return { theme, signature_defaults, laporan_fields };
   }
 
   public exportFullBackup(): string {
     const prefs = this.readLocalPreferences();
     const data = {
-      version: '2.0',
+      version: '2.2',
       app_name: 'Klinik Pratama Lapas Kelas IIB Dompu',
       exported_at: new Date().toISOString(),
       counts: {
         wbp: this.wbpList.length,
         kunjungan_total: this.kunjunganList.length,
-        kunjungan_aktif: this.kunjunganList.filter((k) => !k.dihapus).length,
-        kunjungan_sampah: this.kunjunganList.filter((k) => k.dihapus).length,
+        kunjungan_aktif: this.kunjunganList.filter((k) => !k.dihapus && !k.arsip).length,
+        kunjungan_arsip: this.kunjunganList.filter((k) => Boolean(k.arsip) && !k.dihapus).length,
+        kunjungan_sampah: this.kunjunganList.filter((k) => Boolean(k.dihapus)).length,
         referensi: this.referensiList.length,
         penyakit: this.penyakitList.length,
         sidb_history: this.sidbHistory.length,
         audit_logs: this.auditLogs.length,
         master_obat: this.masterObatList.length,
         resep_obat: this.resepObatList.length,
+        stok_obat_mutasi: this.stokMutasiList.length,
+        stok_mutasi_arsip: this.stokMutasiList.filter((m) => Boolean(m.arsip)).length,
+        observasi: this.observasiList.length,
+        observasi_aktif: this.observasiList.filter((o) => !o.dihapus && o.status === 'aktif').length,
+        observasi_selesai: this.observasiList.filter((o) => !o.dihapus && o.status === 'selesai').length,
+        observasi_logs: this.observasiLogsList.length,
       },
       wbp: this.wbpList,
       kunjungan: this.kunjunganList,
@@ -2203,6 +3354,9 @@ class DataStore {
       audit_logs: this.auditLogs,
       master_obat: this.masterObatList,
       resep_obat: this.resepObatList,
+      stok_obat_mutasi: this.stokMutasiList,
+      observasi: this.observasiList,
+      observasi_logs: this.observasiLogsList,
       preferences: prefs,
     };
     return JSON.stringify(data, null, 2);
@@ -2237,20 +3391,62 @@ class DataStore {
         return false;
       }
 
-      if (Array.isArray(data.wbp)) this.wbpList = data.wbp;
+      if (Array.isArray(data.wbp)) {
+        this.wbpList = data.wbp.map((w: WbpItem) => ({
+          ...w,
+          lama_pidana: normalizeSentenceDuration(w.lama_pidana),
+          batch_bpjs: normalizeBatchBpjsName(w.batch_bpjs),
+          status_arsip: w.status_arsip === 'arsip' ? 'arsip' : 'aktif',
+          alasan_arsip: w.alasan_arsip || '',
+          tanggal_arsip: w.tanggal_arsip || '',
+          catatan_arsip: w.catatan_arsip || '',
+          kamar_sejak: w.kamar_sejak || '',
+        }));
+      }
       if (Array.isArray(data.kunjungan)) {
         this.kunjunganList = data.kunjungan.map((k: KunjunganItem) => ({
           ...k,
           tanggal: normalizeDateIndo(k.tanggal),
+          jam_kunjungan: normalizeJamKunjungan(k.jam_kunjungan) || undefined,
         }));
       }
       if (Array.isArray(data.referensi)) this.referensiList = data.referensi;
       if (Array.isArray(data.penyakit)) this.penyakitList = data.penyakit;
-      if (data.pengaturan) this.pengaturan = { ...INITIAL_PENGATURAN, ...data.pengaturan };
+      if (data.pengaturan) {
+        const merged = { ...INITIAL_PENGATURAN, ...data.pengaturan };
+        this.pengaturan = {
+          ...merged,
+          batches: normalizeBatchConfigs(merged.batches),
+        };
+      }
       if (Array.isArray(data.sidb_history)) this.sidbHistory = data.sidb_history;
       if (Array.isArray(data.audit_logs)) this.auditLogs = data.audit_logs;
-      if (Array.isArray(data.master_obat)) this.masterObatList = data.master_obat;
+      if (Array.isArray(data.master_obat)) {
+        this.masterObatList = data.master_obat.map(normalizeMasterObatRecord);
+      }
       if (Array.isArray(data.resep_obat)) this.resepObatList = data.resep_obat;
+      if (Array.isArray(data.stok_obat_mutasi)) this.stokMutasiList = data.stok_obat_mutasi;
+      if (Array.isArray(data.observasi)) {
+        this.observasiList = data.observasi.map((o: ObservasiItem) => ({
+          ...o,
+          tanggal_mulai: normalizeDateIndo(o.tanggal_mulai),
+          jam_mulai: normalizeObservasiJam(o.jam_mulai, false),
+          tanggal_selesai: o.tanggal_selesai ? normalizeDateIndo(o.tanggal_selesai) : undefined,
+          jam_selesai: o.jam_selesai ? normalizeObservasiJam(o.jam_selesai, false) : undefined,
+          hasil_akhir: normalizeObservasiHasil(o.hasil_akhir),
+        }));
+      } else {
+        this.observasiList = [];
+      }
+      if (Array.isArray(data.observasi_logs)) {
+        this.observasiLogsList = data.observasi_logs.map((l: ObservasiLogItem) => ({
+          ...l,
+          tanggal: normalizeDateIndo(l.tanggal),
+          jam: normalizeObservasiJam(l.jam, false),
+        }));
+      } else {
+        this.observasiLogsList = [];
+      }
       if (typeof window !== 'undefined') {
         if (data.preferences?.theme) {
           localStorage.setItem(STORAGE_KEYS.THEME, data.preferences.theme);
@@ -2263,8 +3459,17 @@ class DataStore {
           );
           window.dispatchEvent(new CustomEvent('klinik:signature-defaults-updated'));
         }
+        if (data.preferences?.laporan_fields && typeof data.preferences.laporan_fields === 'object') {
+          localStorage.setItem(
+            'klinik_dompu_laporan_fields_v1',
+            JSON.stringify(data.preferences.laporan_fields)
+          );
+          window.dispatchEvent(new CustomEvent('klinik:laporan-fields-updated'));
+        }
       }
 
+      this.archivedYearCache.clear();
+      this.archivedResepById.clear();
       this.saveToLocalStorage();
       this.notifyListeners();
 
@@ -2279,6 +3484,12 @@ class DataStore {
           audit_logs: this.auditLogs,
           master_obat: this.masterObatList,
           resep_obat: this.resepObatList,
+          stok_obat_mutasi: this.stokMutasiList,
+          observasi: this.observasiList,
+          observasi_logs: this.observasiLogsList,
+          ...(Array.isArray(data.riwayat_pindah_kamar)
+            ? { riwayat_pindah_kamar: data.riwayat_pindah_kamar }
+            : {}),
         };
         await this.enqueueBatchWrite(async () => {
           await this.apiFetchChecked('/api/backup/restore', {
@@ -2286,6 +3497,8 @@ class DataStore {
             body: JSON.stringify(payload),
           });
         });
+        this.lastKnownServerVersion = 0;
+        await this.syncFromDatabase();
       }
 
       this.logAudit('Pulihkan Backup', 'Memulihkan cadangan menyeluruh sistem ke Cloud SQL');
@@ -2308,8 +3521,8 @@ class DataStore {
   }
 
   // Patient Medical Record (Rekam Medis) aggregator
-  public getPatientMedicalRecord(patientIdOrName: string) {
-    const list = this.getWbpList();
+  public getPatientMedicalRecord(patientIdOrName: string, extraArchivedVisits: CalculatedKunjungan[] = []) {
+    const list = this.getAllWbpList();
     const cleanQuery = patientIdOrName.trim().toLowerCase();
     let patient = list.find((w) => w.id === patientIdOrName);
     if (!patient && cleanQuery) {
@@ -2319,7 +3532,12 @@ class DataStore {
       patient = list.find((w) => w.nama.trim().toLowerCase() === cleanQuery);
     }
 
-    const calculated = this.getCalculatedKunjungan(false);
+    const activeCalculated = this.getCalculatedKunjungan(false);
+    const seenVisitIds = new Set(activeCalculated.map((k) => k.id));
+    const calculated =
+      extraArchivedVisits.length > 0
+        ? [...activeCalculated, ...extraArchivedVisits.filter((k) => !seenVisitIds.has(k.id))]
+        : activeCalculated;
     const patientCleanName = patient ? patient.nama.trim().toLowerCase() : cleanQuery;
     const patientCleanNik = patient?.nik ? patient.nik.trim().toLowerCase() : '';
 
@@ -2336,11 +3554,7 @@ class DataStore {
         }
         return (k.nama || '').trim().toLowerCase() === cleanQuery;
       })
-      .sort((a, b) => {
-        const dateA = parseDateMs(a.tanggal) || 0;
-        const dateB = parseDateMs(b.tanggal) || 0;
-        return dateB - dateA;
-      });
+      .sort(compareVisitsDesc);
 
     const totalVisits = patientVisits.length;
 
@@ -2533,12 +3747,32 @@ class DataStore {
 
   public isObatUsedInResep(obatId: string): boolean {
     const activeVisitIds = new Set(this.kunjunganList.filter((k) => !k.dihapus).map((k) => k.id));
-    return this.resepObatList.some((r) => r.obat_id === obatId && activeVisitIds.has(r.kunjungan_id));
+    if (this.resepObatList.some((r) => r.obat_id === obatId && activeVisitIds.has(r.kunjungan_id))) {
+      return true;
+    }
+    const activeObsIds = new Set(this.observasiList.filter((o) => !o.dihapus).map((o) => o.id));
+    const obatMap = new Map(this.masterObatList.map((o) => [o.id, o]));
+    return this.observasiLogsList.some((l) => {
+      if (!activeObsIds.has(l.observasi_id)) return false;
+      return normalizeObservasiResepItems(l, obatMap).some((item) => item.obat_id === obatId);
+    });
   }
 
   public getResepCountByObatId(obatId: string): number {
     const activeVisitIds = new Set(this.kunjunganList.filter((k) => !k.dihapus).map((k) => k.id));
-    return this.resepObatList.filter((r) => r.obat_id === obatId && activeVisitIds.has(r.kunjungan_id)).length;
+    const visitCount = this.resepObatList.filter(
+      (r) => r.obat_id === obatId && activeVisitIds.has(r.kunjungan_id)
+    ).length;
+    const activeObsIds = new Set(this.observasiList.filter((o) => !o.dihapus).map((o) => o.id));
+    const obatMap = new Map(this.masterObatList.map((o) => [o.id, o]));
+    let obsCount = 0;
+    for (const l of this.observasiLogsList) {
+      if (!activeObsIds.has(l.observasi_id)) continue;
+      obsCount += normalizeObservasiResepItems(l, obatMap).filter(
+        (item) => item.obat_id === obatId
+      ).length;
+    }
+    return visitCount + obsCount;
   }
 
   public deleteMasterObat(id: string, force = false): boolean {
@@ -2552,6 +3786,7 @@ class DataStore {
     if (idx === -1) return false;
     const deleted = this.masterObatList.splice(idx, 1)[0];
     this.resepObatList = this.resepObatList.filter((r) => r.obat_id !== id);
+    this.stokMutasiList = this.stokMutasiList.filter((m) => m.obat_id !== id);
     this.saveToLocalStorage();
     this.notifyListeners();
 
@@ -2593,6 +3828,14 @@ class DataStore {
       throw new Error('Isi per 1 strip harus lebih kecil dari isi per 1 kotak (atau isi 0 jika tidak memakai strip).');
     }
 
+    const rawVialMl =
+      obat.isi_per_vial_ml !== undefined && obat.isi_per_vial_ml !== null
+        ? roundQty(Number(obat.isi_per_vial_ml), 4)
+        : 0;
+    if (!Number.isFinite(rawVialMl) || rawVialMl < 0) {
+      throw new Error('Isi volume per 1 vial (ml) tidak boleh bernilai negatif.');
+    }
+
     const newKey = `${cleanNama.toLowerCase()}_${cleanKekuatan.toLowerCase()}`;
     const duplicate = this.masterObatList.find(
       (o) =>
@@ -2609,13 +3852,28 @@ class DataStore {
       const idx = this.masterObatList.findIndex((o) => o.id === obat.id);
       if (idx === -1) throw new Error('Data obat tidak ditemukan.');
 
+      const existing = this.masterObatList[idx];
+      const cleanSatuan = obat.satuan_terkecil.trim();
+      const resolvedMode =
+        obat.mode_pemakaian ||
+        existing.mode_pemakaian ||
+        inferModePemakaianFromFields(cleanNama, cleanSatuan);
+      const nextVialMl =
+        obat.isi_per_vial_ml !== undefined ? rawVialMl : (existing.isi_per_vial_ml ?? 0);
+      if (resolvedMode === 'suntik' && nextVialMl <= 0) {
+        throw new Error('Isi volume per 1 vial/ampul (ml) wajib lebih dari 0 untuk mode suntik per ml.');
+      }
       const updated: MasterObatItem = {
-        ...this.masterObatList[idx],
+        ...existing,
         nama: cleanNama,
         kekuatan: cleanKekuatan,
-        satuan_terkecil: obat.satuan_terkecil.trim(),
+        satuan_terkecil: cleanSatuan,
         isi_per_kotak: isiPerKotak,
         isi_per_strip: rawStrip,
+        isi_per_vial_ml: nextVialMl,
+        stok_saat_ini: existing.stok_saat_ini ?? 0,
+        stok_minimum: existing.stok_minimum ?? 10,
+        mode_pemakaian: resolvedMode,
         aktif: obat.aktif ?? true,
         diubah_pada: new Date().toISOString(),
       };
@@ -2624,10 +3882,11 @@ class DataStore {
       this.notifyListeners();
 
       if (typeof window !== 'undefined') {
+        const { stok_saat_ini: _omitStok, stok_minimum: _omitMin, ...metadataPayload } = updated;
         void this.enqueueServerWrite('saveMasterObat', () =>
           this.apiFetch('/api/obat', {
             method: 'POST',
-            body: JSON.stringify(updated),
+            body: JSON.stringify(metadataPayload),
           })
         );
       }
@@ -2636,13 +3895,23 @@ class DataStore {
       return { success: true, data: updated };
     } else {
       const newId = 'obat-' + Date.now() + '-' + Math.random().toString(36).substring(2, 6);
+      const cleanSatuan = obat.satuan_terkecil.trim();
+      const resolvedMode =
+        obat.mode_pemakaian || inferModePemakaianFromFields(cleanNama, cleanSatuan);
+      if (resolvedMode === 'suntik' && rawVialMl <= 0) {
+        throw new Error('Isi volume per 1 vial/ampul (ml) wajib lebih dari 0 untuk mode suntik per ml.');
+      }
       const created: MasterObatItem = {
         id: newId,
         nama: cleanNama,
         kekuatan: cleanKekuatan,
-        satuan_terkecil: obat.satuan_terkecil.trim(),
+        satuan_terkecil: cleanSatuan,
         isi_per_kotak: isiPerKotak,
         isi_per_strip: rawStrip,
+        isi_per_vial_ml: rawVialMl,
+        stok_saat_ini: obat.stok_saat_ini ?? 0,
+        stok_minimum: obat.stok_minimum ?? 10,
+        mode_pemakaian: resolvedMode,
         aktif: obat.aktif ?? true,
         dibuat_pada: new Date().toISOString(),
       };
@@ -2664,53 +3933,161 @@ class DataStore {
     }
   }
 
-  public getResepObatList(): ResepObatItem[] {
-    if (this.cachedResepList && this.cachedResepVersion === this.version) {
-      return this.cachedResepList;
+  public updateObatVialConfig(obatId: string, isiPerVialMl: number): MasterObatItem {
+    const idx = this.masterObatList.findIndex((o) => o.id === obatId);
+    if (idx === -1) {
+      throw new Error('Data obat tidak ditemukan.');
     }
+    const cleanMl = roundMl(Number(isiPerVialMl));
+    if (!Number.isFinite(cleanMl) || cleanMl <= 0) {
+      throw new Error('Isi volume per 1 vial (ml) wajib lebih dari 0.');
+    }
+    const existing = this.masterObatList[idx];
+    const updated: MasterObatItem = {
+      ...existing,
+      isi_per_vial_ml: cleanMl,
+      mode_pemakaian: 'suntik',
+      diubah_pada: new Date().toISOString(),
+    };
+    this.masterObatList[idx] = updated;
+    this.saveToLocalStorage([STORAGE_KEYS.MASTER_OBAT]);
+    this.notifyListeners();
+
+    if (typeof window !== 'undefined') {
+      const { stok_saat_ini: _omitStok, stok_minimum: _omitMin, ...metadataPayload } = updated;
+      void this.enqueueServerWrite('updateObatVialConfig', () =>
+        this.apiFetch('/api/obat', {
+          method: 'POST',
+          body: JSON.stringify(metadataPayload),
+        })
+      );
+    }
+
+    this.logAudit(
+      'Atur Kapasitas Vial',
+      `Menetapkan kapasitas ${updated.nama} ${updated.kekuatan}: 1 ${updated.satuan_terkecil} = ${formatDecimalId(cleanMl)} ml`
+    );
+    return updated;
+  }
+
+  private enrichResepItems(items: ResepObatItem[]): ResepObatItem[] {
     const obatMap = new Map<string, MasterObatItem>();
     for (let i = 0; i < this.masterObatList.length; i++) {
       obatMap.set(this.masterObatList[i].id, this.masterObatList[i]);
     }
-    const enriched = this.resepObatList.map((r) => {
+    return items.map((r) => {
       const obat = obatMap.get(r.obat_id);
-      const nama = obat ? obat.nama : 'Obat Tidak Dikenal';
-      const kekuatan = obat ? obat.kekuatan : '';
-      const satuan = obat ? obat.satuan_terkecil : 'satuan';
+      const nama = obat ? obat.nama : r.nama_obat || 'Obat Tidak Dikenal';
+      const kekuatan = obat ? obat.kekuatan : r.kekuatan || '';
+      const satuanKemasan = obat ? obat.satuan_terkecil : r.satuan_terkecil || 'satuan';
+      const effectiveSatuan = r.satuan_pemberian || satuanKemasan;
       return {
         ...r,
         nama_obat: nama,
         obat_nama: kekuatan ? `${nama} ${kekuatan}` : nama,
         kekuatan,
         obat_kekuatan: kekuatan,
-        satuan_terkecil: satuan,
-        satuan,
-        isi_per_kotak: obat ? obat.isi_per_kotak : 1,
-        isi_per_strip: obat ? (obat.isi_per_strip ?? 0) : 0,
+        satuan_terkecil: satuanKemasan,
+        satuan_pemberian: r.satuan_pemberian,
+        potong_stok: r.potong_stok !== false,
+        satuan: effectiveSatuan,
+        isi_per_kotak: obat ? obat.isi_per_kotak : r.isi_per_kotak || 1,
+        isi_per_strip: obat ? (obat.isi_per_strip ?? 0) : (r.isi_per_strip ?? 0),
+        isi_per_vial_ml: obat ? (obat.isi_per_vial_ml ?? 0) : (r.isi_per_vial_ml ?? 0),
       };
     });
+  }
+
+  public getResepObatList(): ResepObatItem[] {
+    if (this.cachedResepList && this.cachedResepVersion === this.version) {
+      return this.cachedResepList;
+    }
+    const enriched = this.enrichResepItems(this.resepObatList);
     this.cachedResepList = enriched;
     this.cachedResepVersion = this.version;
     return enriched;
   }
 
   public getResepByKunjunganId(kunjunganId: string): ResepObatItem[] {
-    return this.getResepObatList().filter((r) => r.kunjungan_id === kunjunganId);
+    const active = this.getResepObatList().filter((r) => r.kunjungan_id === kunjunganId);
+    if (active.length > 0) return active;
+    const archivedMatches: ResepObatItem[] = [];
+    this.archivedResepById.forEach((r) => {
+      if (r.kunjungan_id === kunjunganId) {
+        archivedMatches.push(r);
+      }
+    });
+    return archivedMatches.length > 0 ? this.enrichResepItems(archivedMatches) : [];
   }
 
   public saveResepForKunjungan(kunjunganId: string, items: ResepObatItem[]): void {
+    const obatMap = new Map<string, MasterObatItem>();
+    for (const o of this.masterObatList) {
+      obatMap.set(o.id, o);
+    }
+
+    const oldQtyByObat = new Map<string, number>();
+    for (const r of this.resepObatList) {
+      if (r.kunjungan_id === kunjunganId && r.potong_stok !== false) {
+        const obat = obatMap.get(r.obat_id);
+        const baseQty = convertResepQtyToBaseStock({
+          jumlahDiberikan: r.jumlah_diberikan || 0,
+          satuanPemberian: r.satuan_pemberian,
+          potongStok: r.potong_stok,
+          isiPerVialMl: obat?.isi_per_vial_ml ?? r.isi_per_vial_ml,
+          satuanTerkecil: obat?.satuan_terkecil ?? r.satuan_terkecil,
+        });
+        oldQtyByObat.set(r.obat_id, roundQty((oldQtyByObat.get(r.obat_id) ?? 0) + baseQty, 6));
+      }
+    }
+
     this.resepObatList = this.resepObatList.filter((r) => r.kunjungan_id !== kunjunganId);
 
     const valid = items
       .filter((i) => i.obat_id && Number(i.jumlah_diberikan) > 0)
-      .map((i, idx) => ({
-        ...i,
-        id: i.id || `resep-${Date.now()}-${idx}-${Math.random().toString(36).substring(2, 6)}`,
-        kunjungan_id: kunjunganId,
-        jumlah_diberikan: Math.max(1, Math.round(Number(i.jumlah_diberikan))),
-      }));
+      .map((i, idx) => {
+        const { is_auto_bundle: _omitBundle, ...rest } = i;
+        const parsedQty = roundQty(Number(i.jumlah_diberikan), 4);
+        return {
+          ...rest,
+          id: i.id || `resep-${Date.now()}-${idx}-${Math.random().toString(36).substring(2, 6)}`,
+          kunjungan_id: kunjunganId,
+          jumlah_diberikan: parsedQty > 0 ? parsedQty : 1,
+          satuan_pemberian: i.satuan_pemberian || undefined,
+          potong_stok: i.potong_stok !== false,
+        };
+      });
 
     this.resepObatList.push(...valid);
+
+    const visit = this.kunjunganList.find((k) => k.id === kunjunganId);
+    const isActiveVisit = !visit || !visit.dihapus;
+    if (isActiveVisit) {
+      const newQtyByObat = new Map<string, number>();
+      for (const r of valid) {
+        if (r.potong_stok === false) continue;
+        const obat = obatMap.get(r.obat_id);
+        const baseQty = convertResepQtyToBaseStock({
+          jumlahDiberikan: r.jumlah_diberikan || 0,
+          satuanPemberian: r.satuan_pemberian,
+          potongStok: r.potong_stok,
+          isiPerVialMl: obat?.isi_per_vial_ml ?? r.isi_per_vial_ml,
+          satuanTerkecil: obat?.satuan_terkecil ?? r.satuan_terkecil,
+        });
+        newQtyByObat.set(r.obat_id, roundQty((newQtyByObat.get(r.obat_id) ?? 0) + baseQty, 6));
+      }
+      const allObatIds = new Set([...oldQtyByObat.keys(), ...newQtyByObat.keys()]);
+      for (const obatId of allObatIds) {
+        const delta = roundQty((oldQtyByObat.get(obatId) ?? 0) - (newQtyByObat.get(obatId) ?? 0), 6);
+        if (Math.abs(delta) > 1e-6) {
+          const obat = obatMap.get(obatId);
+          if (obat) {
+            obat.stok_saat_ini = roundQty((obat.stok_saat_ini ?? 0) + delta, 6);
+          }
+        }
+      }
+    }
+
     this.saveToLocalStorage();
     this.notifyListeners();
 
@@ -2723,22 +4100,1212 @@ class DataStore {
       );
     }
   }
+
+  // =========================================================================
+  // STOK OBAT & MUTASI (MASUK & STOK OPNAME) METHODS
+  // =========================================================================
+
+  public getStokMutasiList(): StokMutasiItem[] {
+    const obatMap = new Map<string, MasterObatItem>();
+    for (let i = 0; i < this.masterObatList.length; i++) {
+      obatMap.set(this.masterObatList[i].id, this.masterObatList[i]);
+    }
+    return this.stokMutasiList.map((m) => {
+      const obat = obatMap.get(m.obat_id);
+      return {
+        ...m,
+        obat_nama: obat ? `${obat.nama} ${obat.kekuatan}`.trim() : m.obat_nama || 'Obat Terhapus',
+        satuan_terkecil: obat ? obat.satuan_terkecil : m.satuan_terkecil || 'satuan',
+      };
+    });
+  }
+
+  public getStokMutasiListForYears(years: number[]): StokMutasiItem[] {
+    const base = this.getStokMutasiList();
+    if (!years || years.length === 0) return base;
+    const obatMap = new Map<string, MasterObatItem>();
+    for (let i = 0; i < this.masterObatList.length; i++) {
+      obatMap.set(this.masterObatList[i].id, this.masterObatList[i]);
+    }
+    const extra: StokMutasiItem[] = [];
+    const seenIds = new Set(base.map((m) => m.id));
+    for (const year of years) {
+      const cached = this.archivedYearCache.get(year);
+      if (!cached || !Array.isArray(cached.stok_obat_mutasi)) continue;
+      for (const m of cached.stok_obat_mutasi) {
+        if (seenIds.has(m.id)) continue;
+        seenIds.add(m.id);
+        const obat = obatMap.get(m.obat_id);
+        extra.push({
+          ...m,
+          obat_nama: obat ? `${obat.nama} ${obat.kekuatan}`.trim() : m.obat_nama || 'Obat Terhapus',
+          satuan_terkecil: obat ? obat.satuan_terkecil : m.satuan_terkecil || 'satuan',
+        });
+      }
+    }
+    if (extra.length === 0) return base;
+    return [...base, ...extra].sort((a, b) => {
+      const msDiff = (parseDateMs(b.tanggal) ?? 0) - (parseDateMs(a.tanggal) ?? 0);
+      if (msDiff !== 0) return msDiff;
+      return String(b.dibuat_pada || '').localeCompare(String(a.dibuat_pada || ''));
+    });
+  }
+
+  public getStokAlertsSummary(): {
+    lowCount: number;
+    emptyCount: number;
+    safeCount: number;
+    totalAlertCount: number;
+    totalActive: number;
+  } {
+    let lowCount = 0;
+    let emptyCount = 0;
+    let safeCount = 0;
+    let totalActive = 0;
+    for (const o of this.masterObatList) {
+      if (!o.aktif) continue;
+      totalActive += 1;
+      const stok = o.stok_saat_ini ?? 0;
+      const min = o.stok_minimum ?? 10;
+      if (stok <= 0) {
+        emptyCount += 1;
+      } else if (stok <= min) {
+        lowCount += 1;
+      } else {
+        safeCount += 1;
+      }
+    }
+    return {
+      lowCount,
+      emptyCount,
+      safeCount,
+      totalAlertCount: lowCount + emptyCount,
+      totalActive,
+    };
+  }
+
+  public async catatStokMasuk(params: {
+    obat_id: string;
+    jumlah: number;
+    satuan_mode: 'satuan' | 'kotak' | 'ml';
+    tanggal: string;
+    keterangan?: string;
+  }): Promise<{ obat: MasterObatItem; mutasi: StokMutasiItem }> {
+    const target = this.masterObatList.find((o) => o.id === params.obat_id);
+    if (!target) throw new Error('Data obat tidak ditemukan.');
+    const rawJumlah = Number(params.jumlah);
+    const jumlah =
+      params.satuan_mode === 'ml' ? roundQty(rawJumlah, 4) : Math.round(rawJumlah);
+    if (!Number.isFinite(jumlah) || jumlah <= 0) {
+      throw new Error('Jumlah stok masuk harus lebih dari 0.');
+    }
+
+    const mutasiId = `mutasi-${Date.now()}-${Math.random().toString(36).substring(2, 7)}`;
+
+    if (typeof window !== 'undefined') {
+      const result = await this.enqueueBatchWrite(async () => {
+        const res = await this.apiFetchChecked('/api/stok-obat/masuk', {
+          method: 'POST',
+          body: JSON.stringify({
+            id: mutasiId,
+            obat_id: params.obat_id,
+            jumlah,
+            satuan_mode: params.satuan_mode,
+            tanggal: params.tanggal,
+            keterangan: params.keterangan,
+          }),
+        });
+        return (await res.json()) as { obat: MasterObatItem; mutasi: StokMutasiItem };
+      });
+
+      const idx = this.masterObatList.findIndex((o) => o.id === result.obat.id);
+      if (idx !== -1) {
+        this.masterObatList[idx] = result.obat;
+      }
+      this.stokMutasiList.unshift(result.mutasi);
+      this.saveToLocalStorage([STORAGE_KEYS.MASTER_OBAT, STORAGE_KEYS.STOK_MUTASI]);
+      this.notifyListeners();
+      this.logAudit(
+        'Catat Stok Masuk',
+        `Menambah stok ${target.nama} ${target.kekuatan} (+${formatDecimalId(result.mutasi.jumlah_perubahan, 2)} ${target.satuan_terkecil})`
+      );
+      return result;
+    }
+
+    const qtySatuan =
+      params.satuan_mode === 'kotak'
+        ? jumlah * Math.max(1, target.isi_per_kotak || 1)
+        : params.satuan_mode === 'ml' && (target.isi_per_vial_ml ?? 0) > 0
+          ? roundQty(jumlah / target.isi_per_vial_ml!, 6)
+          : jumlah;
+    const before = roundQty(target.stok_saat_ini ?? 0, 6);
+    const after = roundQty(before + qtySatuan, 6);
+    target.stok_saat_ini = after;
+    const mutasi: StokMutasiItem = {
+      id: mutasiId,
+      obat_id: target.id,
+      tipe: 'masuk',
+      jumlah_perubahan: qtySatuan,
+      saldo_sebelum: before,
+      saldo_sesudah: after,
+      tanggal: params.tanggal,
+      keterangan: params.keterangan,
+      dibuat_pada: new Date().toISOString(),
+    };
+    this.stokMutasiList.unshift(mutasi);
+    this.notifyListeners();
+    return { obat: target, mutasi };
+  }
+
+  public async simpanStokOpname(params: {
+    entries: Array<{ obat_id: string; stok_fisik: number; stok_minimum?: number }>;
+    tanggal: string;
+    keterangan?: string;
+  }): Promise<{ updatedCount: number; mutasiCount: number }> {
+    if (!params.entries.length) {
+      throw new Error('Tidak ada perubahan stok opname untuk disimpan.');
+    }
+
+    const payloadEntries = params.entries.map((e, i) => ({
+      mutasi_id: `opname-${Date.now()}-${i}-${Math.random().toString(36).substring(2, 6)}`,
+      obat_id: e.obat_id,
+      stok_fisik: Math.max(0, roundQty(Number(e.stok_fisik), 6)),
+      stok_minimum:
+        e.stok_minimum !== undefined
+          ? Math.max(0, roundQty(Number(e.stok_minimum), 6))
+          : undefined,
+    }));
+
+    if (typeof window !== 'undefined') {
+      const result = await this.enqueueBatchWrite(async () => {
+        const res = await this.apiFetchChecked('/api/stok-obat/opname', {
+          method: 'POST',
+          body: JSON.stringify({
+            entries: payloadEntries,
+            tanggal: params.tanggal,
+            keterangan: params.keterangan,
+          }),
+        });
+        return (await res.json()) as {
+          updated_obat: MasterObatItem[];
+          mutasi: StokMutasiItem[];
+        };
+      });
+
+      const updatedMap = new Map(result.updated_obat.map((o) => [o.id, o]));
+      this.masterObatList = this.masterObatList.map((o) => updatedMap.get(o.id) ?? o);
+      if (result.mutasi.length > 0) {
+        this.stokMutasiList = [...result.mutasi.reverse(), ...this.stokMutasiList];
+      }
+      this.saveToLocalStorage([STORAGE_KEYS.MASTER_OBAT, STORAGE_KEYS.STOK_MUTASI]);
+      this.notifyListeners();
+      this.logAudit(
+        'Stok Opname',
+        `Memperbarui ${result.updated_obat.length} item obat (${result.mutasi.length} penyesuaian saldo)`
+      );
+      return {
+        updatedCount: result.updated_obat.length,
+        mutasiCount: result.mutasi.length,
+      };
+    }
+
+    return { updatedCount: 0, mutasiCount: 0 };
+  }
+
+  public async updateStokMinimum(obatId: string, stokMinimum: number): Promise<MasterObatItem> {
+    const safeMin = Math.max(0, roundQty(Number(stokMinimum), 6));
+    if (typeof window !== 'undefined') {
+      const updated = await this.enqueueBatchWrite(async () => {
+        const res = await this.apiFetchChecked(
+          `/api/stok-obat/minimum/${encodeURIComponent(obatId)}`,
+          {
+            method: 'PATCH',
+            body: JSON.stringify({ stok_minimum: safeMin }),
+          }
+        );
+        return (await res.json()) as MasterObatItem;
+      });
+      const idx = this.masterObatList.findIndex((o) => o.id === updated.id);
+      if (idx !== -1) {
+        this.masterObatList[idx] = updated;
+      }
+      this.saveToLocalStorage([STORAGE_KEYS.MASTER_OBAT]);
+      this.notifyListeners();
+      this.logAudit(
+        'Ubah Batas Minimum Stok',
+        `Batas minimum ${updated.nama} ${updated.kekuatan} diubah menjadi ${safeMin} ${updated.satuan_terkecil}`
+      );
+      return updated;
+    }
+    const target = this.masterObatList.find((o) => o.id === obatId);
+    if (!target) throw new Error('Obat tidak ditemukan.');
+    target.stok_minimum = safeMin;
+    this.notifyListeners();
+    return target;
+  }
+
+  public async catatPemakaianKlinik(params: {
+    obat_id: string;
+    jumlah?: number;
+    tanggal: string;
+    keterangan?: string;
+  }): Promise<{ obat: MasterObatItem; mutasi: StokMutasiItem }> {
+    const target = this.masterObatList.find((o) => o.id === params.obat_id);
+    if (!target) throw new Error('Data obat tidak ditemukan.');
+    const jumlah = Math.round(Number(params.jumlah ?? 1));
+    if (!Number.isFinite(jumlah) || jumlah <= 0) {
+      throw new Error('Jumlah kemasan yang dibuka harus lebih dari 0.');
+    }
+
+    const mutasiId = `klinik-${Date.now()}-${Math.random().toString(36).substring(2, 7)}`;
+
+    if (typeof window !== 'undefined') {
+      const result = await this.enqueueBatchWrite(async () => {
+        const res = await this.apiFetchChecked('/api/stok-obat/pakai-klinik', {
+          method: 'POST',
+          body: JSON.stringify({
+            id: mutasiId,
+            obat_id: params.obat_id,
+            jumlah,
+            tanggal: params.tanggal,
+            keterangan: params.keterangan || 'Buka kemasan baru untuk pemakaian di klinik',
+          }),
+        });
+        return (await res.json()) as { obat: MasterObatItem; mutasi: StokMutasiItem };
+      });
+
+      const idx = this.masterObatList.findIndex((o) => o.id === result.obat.id);
+      if (idx !== -1) {
+        this.masterObatList[idx] = result.obat;
+      }
+      this.stokMutasiList.unshift(result.mutasi);
+      this.saveToLocalStorage([STORAGE_KEYS.MASTER_OBAT, STORAGE_KEYS.STOK_MUTASI]);
+      this.notifyListeners();
+      this.logAudit(
+        'Pemakaian Kemasan Klinik',
+        `Membuka ${jumlah} ${target.satuan_terkecil} ${target.nama} ${target.kekuatan} untuk pemakaian di klinik (sisa: ${result.obat.stok_saat_ini ?? 0})`
+      );
+      return result;
+    }
+
+    const before = target.stok_saat_ini ?? 0;
+    const after = before - jumlah;
+    target.stok_saat_ini = after;
+    const mutasi: StokMutasiItem = {
+      id: mutasiId,
+      obat_id: target.id,
+      tipe: 'pakai_klinik',
+      jumlah_perubahan: -jumlah,
+      saldo_sebelum: before,
+      saldo_sesudah: after,
+      tanggal: params.tanggal,
+      keterangan: params.keterangan || 'Buka kemasan baru untuk pemakaian di klinik',
+      dibuat_pada: new Date().toISOString(),
+    };
+    this.stokMutasiList.unshift(mutasi);
+    this.notifyListeners();
+    return { obat: target, mutasi };
+  }
+
+  public async batalStokMasuk(mutasiId: string): Promise<void> {
+    if (typeof window !== 'undefined') {
+      const result = await this.enqueueBatchWrite(async () => {
+        const res = await this.apiFetchChecked(
+          `/api/stok-obat/mutasi/${encodeURIComponent(mutasiId)}`,
+          {
+            method: 'DELETE',
+          }
+        );
+        return (await res.json()) as {
+          deleted: StokMutasiItem;
+          updated_obat: MasterObatItem | null;
+        };
+      });
+      this.stokMutasiList = this.stokMutasiList.filter((m) => m.id !== mutasiId);
+      if (result.updated_obat) {
+        const idx = this.masterObatList.findIndex((o) => o.id === result.updated_obat!.id);
+        if (idx !== -1) {
+          this.masterObatList[idx] = result.updated_obat;
+        }
+      }
+      this.saveToLocalStorage([STORAGE_KEYS.MASTER_OBAT, STORAGE_KEYS.STOK_MUTASI]);
+      this.notifyListeners();
+      const labelAksi =
+        result.deleted.tipe === 'pakai_klinik'
+          ? 'Batalkan Pemakaian Kemasan Klinik'
+          : 'Batalkan Stok Masuk';
+      this.logAudit(
+        labelAksi,
+        `Membatalkan mutasi stok (${result.deleted.jumlah_perubahan > 0 ? `+${result.deleted.jumlah_perubahan}` : result.deleted.jumlah_perubahan})`
+      );
+    }
+  }
+
+  // =========================================================================
+  // OBSERVASI PASIEN & CATATAN PEMANTAUAN METHODS
+  // =========================================================================
+
+  public getObservasiList(includeDeleted = false): ObservasiItem[] {
+    const filtered = includeDeleted
+      ? [...this.observasiList]
+      : this.observasiList.filter((o) => !o.dihapus);
+    return filtered.sort(compareObservasiDesc);
+  }
+
+  public getObservasiById(id: string): ObservasiItem | undefined {
+    return this.observasiList.find((o) => o.id === id && !o.dihapus);
+  }
+
+  public getActiveObservasiCount(): number {
+    return this.observasiList.filter((o) => !o.dihapus && o.status === 'aktif').length;
+  }
+
+  public getActiveObservasiForPatient(patient: {
+    wbpId?: string;
+    nik?: string;
+    nama?: string;
+  }): ObservasiItem | undefined {
+    return findActiveObservasiForPatient(this.observasiList, patient);
+  }
+
+  public getObservasiByKunjunganId(kunjunganId: string, includeDeleted = false): ObservasiItem | undefined {
+    if (!kunjunganId) return undefined;
+    return this.observasiList.find(
+      (o) => (includeDeleted || !o.dihapus) && o.kunjungan_id === kunjunganId
+    );
+  }
+
+  public getAllObservasiLogs(): ObservasiLogItem[] {
+    return [...this.observasiLogsList].sort(compareObservasiLogsDesc);
+  }
+
+  public getObservasiLogsByObservasiId(observasiId: string): ObservasiLogItem[] {
+    return this.observasiLogsList
+      .filter((l) => l.observasi_id === observasiId)
+      .sort(compareObservasiLogsDesc);
+  }
+
+  public getLatestObservasiLog(observasiId: string): ObservasiLogItem | undefined {
+    const logs = this.getObservasiLogsByObservasiId(observasiId);
+    return logs[0];
+  }
+
+  public getObservasiByPatient(
+    patientIdOrName: string
+  ): Array<ObservasiItem & { logs: ObservasiLogItem[] }> {
+    const cleanQuery = (patientIdOrName || '').trim().toLowerCase();
+    if (!cleanQuery) return [];
+    const list = this.getAllWbpList();
+    let patient = list.find((w) => w.id === patientIdOrName);
+    if (!patient) patient = list.find((w) => (w.nik || '').trim().toLowerCase() === cleanQuery);
+    if (!patient) patient = list.find((w) => w.nama.trim().toLowerCase() === cleanQuery);
+
+    const pName = patient ? patient.nama.trim().toLowerCase() : cleanQuery;
+    const pNik = patient?.nik ? patient.nik.trim().toLowerCase() : '';
+
+    return this.getObservasiList(false)
+      .filter((o) => {
+        if (patient) {
+          const oName = (o.nama || '').trim().toLowerCase();
+          const oNik = (o.nik || '').trim().toLowerCase();
+          return (
+            o.wbp_id === patient.id ||
+            (pNik !== '' && oNik === pNik) ||
+            (pName !== '' && oName === pName)
+          );
+        }
+        return (o.nama || '').trim().toLowerCase() === cleanQuery;
+      })
+      .map((obs) => ({
+        ...obs,
+        logs: this.getObservasiLogsByObservasiId(obs.id),
+      }));
+  }
+
+  public getMasterObatMap(): Map<string, MasterObatItem> {
+    const map = new Map<string, MasterObatItem>();
+    for (const o of this.masterObatList) {
+      map.set(o.id, o);
+    }
+    return map;
+  }
+
+  private normalizeObservasiLogMeds(
+    logId: string,
+    raw: {
+      resep_items?: ResepObatItem[] | null;
+      obat_id?: string | null;
+      jumlah_obat?: number | string | null;
+      satuan_obat?: string | null;
+      aturan_obat?: string | null;
+    }
+  ): {
+    resep_items?: ResepObatItem[];
+    obat_id?: string;
+    jumlah_obat?: number;
+    satuan_obat?: string;
+    aturan_obat?: string;
+  } {
+    const obatMap = this.getMasterObatMap();
+    const sanitized = sanitizeObservasiResepItems(
+      raw.resep_items,
+      {
+        id: logId,
+        obat_id: raw.obat_id,
+        jumlah_obat: raw.jumlah_obat,
+        satuan_obat: raw.satuan_obat,
+        aturan_obat: raw.aturan_obat,
+      },
+      obatMap
+    );
+    const enriched = this.enrichResepItems(sanitized).map((item, idx) => {
+      const { is_auto_bundle: _omitBundle, ...rest } = item;
+      return {
+        ...rest,
+        id: item.id || `obsresep-${logId}-${idx}`,
+        kunjungan_id: logId,
+      };
+    });
+    const first = enriched[0];
+    return {
+      resep_items: enriched.length > 0 ? enriched : undefined,
+      obat_id: first ? first.obat_id : undefined,
+      jumlah_obat: first ? first.jumlah_diberikan : undefined,
+      satuan_obat: first
+        ? first.satuan_pemberian || first.satuan_terkecil || first.satuan
+        : undefined,
+      aturan_obat: first?.aturan_pakai || undefined,
+    };
+  }
+
+  private adjustStockForObservasiLog(
+    log: Partial<ObservasiLogItem>,
+    direction: 1 | -1
+  ): void {
+    const obatMap = this.getMasterObatMap();
+    const items = normalizeObservasiResepItems(log, obatMap);
+    for (const item of items) {
+      if (item.potong_stok === false) continue;
+      const obat = obatMap.get(item.obat_id);
+      if (!obat) continue;
+      const baseQty = convertResepQtyToBaseStock({
+        jumlahDiberikan: item.jumlah_diberikan || 0,
+        satuanPemberian: item.satuan_pemberian,
+        potongStok: item.potong_stok,
+        isiPerVialMl: obat.isi_per_vial_ml ?? item.isi_per_vial_ml,
+        satuanTerkecil: obat.satuan_terkecil ?? item.satuan_terkecil,
+      });
+      if (baseQty > 0) {
+        obat.stok_saat_ini = roundQty((obat.stok_saat_ini ?? 0) + direction * baseQty, 6);
+      }
+    }
+  }
+
+  public getObservasiMedicineReportData(targetYears?: number[]): {
+    resepEntries: ResepObatItem[];
+    syntheticVisits: CalculatedKunjungan[];
+  } {
+    const yearFilter =
+      targetYears && targetYears.length > 0 ? new Set(targetYears) : null;
+    const obatMap = this.getMasterObatMap();
+    const wbpMap = new Map(this.getAllWbpList().map((w) => [w.id, w]));
+    const activeObsMap = new Map<string, ObservasiItem>();
+    for (const obs of this.observasiList) {
+      if (!obs.dihapus) {
+        activeObsMap.set(obs.id, obs);
+      }
+    }
+
+    const resepEntries: ResepObatItem[] = [];
+    const syntheticVisits: CalculatedKunjungan[] = [];
+
+    for (const log of this.observasiLogsList) {
+      const obs = activeObsMap.get(log.observasi_id);
+      if (!obs) continue;
+
+      const items = normalizeObservasiResepItems(log, obatMap).filter(
+        (i) => i.obat_id && Number(i.jumlah_diberikan) > 0
+      );
+      if (items.length === 0) continue;
+
+      const tanggalLog = normalizeDateIndo(log.tanggal || obs.tanggal_mulai);
+      if (yearFilter) {
+        const d = parseDate(tanggalLog);
+        if (d && !yearFilter.has(d.getFullYear())) continue;
+      }
+
+      const syntheticVisitId = `obslog-${log.id}`;
+      const enriched = this.enrichResepItems(items).map((item, idx) => ({
+        ...item,
+        id: item.id || `obsresep-${log.id}-${idx}`,
+        kunjungan_id: syntheticVisitId,
+      }));
+      resepEntries.push(...enriched);
+
+      const matchedWbp =
+        (obs.wbp_id ? wbpMap.get(obs.wbp_id) : undefined) ||
+        this.resolveMatchingWbp(obs.wbp_id, obs.nik, obs.nama);
+
+      syntheticVisits.push({
+        id: syntheticVisitId,
+        tanggal: tanggalLog,
+        jam_kunjungan: log.jam || obs.jam_mulai,
+        wbp_id: matchedWbp?.id || obs.wbp_id || '',
+        wbp: matchedWbp,
+        nama: obs.nama,
+        nik: obs.nik || matchedWbp?.nik || '',
+        kamar: obs.kamar || matchedWbp?.kamar || '',
+        keluhan1: log.keluhan || obs.alasan_observasi || 'Pemantauan Observasi',
+        keluhan2: '',
+        keluhan3: '',
+        penyakit1: obs.diagnosa_awal || 'Pemantauan Observasi',
+        jenis1: 'Tidak Menular',
+        penyakit2: '',
+        penyakit3: '',
+        terapi: formatObservasiResepSummary(enriched, obatMap),
+        dokter_pemeriksa: '',
+        perawat: log.petugas || obs.petugas_mulai || '',
+        catatan: 'Pemantauan Ruang Observasi',
+        status_wbp: matchedWbp ? 'Aktif' : 'TIDAK DITEMUKAN',
+        batch_bpjs: matchedWbp?.batch_bpjs || 'Belum masuk batch',
+        is_duplicate: false,
+        is_frequent: false,
+        dihapus: false,
+        dibuat_pada: log.dibuat_pada || obs.dibuat_pada,
+        diubah_pada: log.diubah_pada,
+      });
+    }
+
+    return { resepEntries, syntheticVisits };
+  }
+
+  public startObservasi(
+    input: {
+      wbp_id?: string;
+      kunjungan_id?: string;
+      nama: string;
+      nik?: string;
+      kamar?: string;
+      tanggal_mulai?: string;
+      jam_mulai?: string;
+      alasan_observasi?: string;
+      diagnosa_awal?: string;
+      petugas_mulai?: string;
+    },
+    initialLog?: {
+      tekanan_darah?: string;
+      suhu?: number | string;
+      nadi?: number | string;
+      pernapasan?: number | string;
+      spo2?: number | string;
+      keluhan?: string;
+      perkembangan?: string;
+      obat_id?: string;
+      jumlah_obat?: number | string;
+      satuan_obat?: string;
+      aturan_obat?: string;
+      resep_items?: ResepObatItem[];
+      petugas?: string;
+      tanggal?: string;
+      jam?: string;
+    }
+  ): { observasi: ObservasiItem; initialLog?: ObservasiLogItem; alreadyActive?: boolean } {
+    const cleanNama = (input.nama || '').trim();
+    if (!cleanNama) {
+      throw new Error('Nama pasien wajib diisi untuk memulai observasi.');
+    }
+
+    const existingActive = this.getActiveObservasiForPatient({
+      wbpId: input.wbp_id,
+      nik: input.nik,
+      nama: cleanNama,
+    });
+    if (existingActive) {
+      throw new Error(
+        `Pasien "${existingActive.nama}" sedang aktif dipantau di Ruang Observasi sejak ${existingActive.tanggal_mulai} pukul ${existingActive.jam_mulai} WITA.`
+      );
+    }
+
+    const nowIso = new Date().toISOString();
+    const defaultPetugas =
+      (input.petugas_mulai || '').trim() ||
+      this.pengaturan.perawat_pemeriksa ||
+      this.pengaturan.dokter_penanggung_jawab ||
+      'Petugas Klinik';
+    const tanggalMulai = input.tanggal_mulai
+      ? normalizeDateIndo(input.tanggal_mulai)
+      : getWitaDateIndo();
+    const jamMulai = normalizeObservasiJam(input.jam_mulai, true);
+    const diagnosaAwal = (input.diagnosa_awal || '').trim();
+    const alasan = (input.alasan_observasi || '').trim() || diagnosaAwal || 'Pemantauan klinis berkala';
+
+    const obsItem: ObservasiItem = {
+      id: `obs-${Date.now()}-${Math.random().toString(36).substring(2, 6)}`,
+      wbp_id: input.wbp_id?.trim() || undefined,
+      kunjungan_id: input.kunjungan_id?.trim() || undefined,
+      nama: cleanNama,
+      nik: (input.nik || '').trim(),
+      kamar: (input.kamar || '').trim(),
+      tanggal_mulai: tanggalMulai,
+      jam_mulai: jamMulai,
+      alasan_observasi: alasan,
+      diagnosa_awal: diagnosaAwal,
+      status: 'aktif',
+      petugas_mulai: defaultPetugas,
+      dihapus: false,
+      dibuat_pada: nowIso,
+    };
+
+    let createdLog: ObservasiLogItem | undefined;
+    if (initialLog && hasObservasiLogContent(initialLog)) {
+      const logId = `obslog-${Date.now()}-${Math.random().toString(36).substring(2, 6)}`;
+      const normalizedMeds = this.normalizeObservasiLogMeds(logId, {
+        resep_items: initialLog.resep_items,
+        obat_id: initialLog.obat_id,
+        jumlah_obat: initialLog.jumlah_obat,
+        satuan_obat: initialLog.satuan_obat,
+        aturan_obat: initialLog.aturan_obat,
+      });
+      createdLog = {
+        id: logId,
+        observasi_id: obsItem.id,
+        tanggal: initialLog.tanggal ? normalizeDateIndo(initialLog.tanggal) : tanggalMulai,
+        jam: normalizeObservasiJam(initialLog.jam || jamMulai, true),
+        tekanan_darah: initialLog.tekanan_darah?.trim() || undefined,
+        suhu: parseVitalNumber(initialLog.suhu, { min: 30, max: 45, integer: false }),
+        nadi: parseVitalNumber(initialLog.nadi, { min: 20, max: 260, integer: true }),
+        pernapasan: parseVitalNumber(initialLog.pernapasan, { min: 5, max: 80, integer: true }),
+        spo2: parseVitalNumber(initialLog.spo2, { min: 40, max: 100, integer: true }),
+        keluhan: initialLog.keluhan?.trim() || undefined,
+        perkembangan: initialLog.perkembangan?.trim() || undefined,
+        ...normalizedMeds,
+        petugas: initialLog.petugas?.trim() || defaultPetugas,
+        dibuat_pada: nowIso,
+      };
+      this.adjustStockForObservasiLog(createdLog, -1);
+      this.observasiLogsList.unshift(createdLog);
+    }
+
+    this.observasiList.unshift(obsItem);
+    this.saveToLocalStorage([
+      STORAGE_KEYS.OBSERVASI,
+      STORAGE_KEYS.OBSERVASI_LOGS,
+      STORAGE_KEYS.MASTER_OBAT,
+    ]);
+    this.notifyListeners();
+
+    if (typeof window !== 'undefined') {
+      void this.enqueueServerWrite('startObservasi', () =>
+        this.apiFetch('/api/observasi', {
+          method: 'POST',
+          body: JSON.stringify({
+            ...obsItem,
+            ...(createdLog ? { initial_log: createdLog } : {}),
+          }),
+        })
+      );
+    }
+
+    this.logAudit(
+      'Mulai Observasi Pasien',
+      `Memasukkan ${obsItem.nama} ke pemantauan observasi (${obsItem.alasan_observasi})`
+    );
+    return { observasi: obsItem, initialLog: createdLog };
+  }
+
+  public updateObservasiInfo(
+    observasiId: string,
+    updates: Partial<
+      Pick<
+        ObservasiItem,
+        'alasan_observasi' | 'diagnosa_awal' | 'kamar' | 'tanggal_mulai' | 'jam_mulai' | 'petugas_mulai'
+      >
+    >
+  ): ObservasiItem {
+    const idx = this.observasiList.findIndex((o) => o.id === observasiId && !o.dihapus);
+    if (idx === -1) {
+      throw new Error('Data observasi tidak ditemukan.');
+    }
+    const existing = this.observasiList[idx];
+    const updated: ObservasiItem = {
+      ...existing,
+      alasan_observasi:
+        updates.alasan_observasi !== undefined
+          ? updates.alasan_observasi.trim() || existing.alasan_observasi
+          : existing.alasan_observasi,
+      diagnosa_awal:
+        updates.diagnosa_awal !== undefined ? updates.diagnosa_awal.trim() : existing.diagnosa_awal,
+      kamar: updates.kamar !== undefined ? updates.kamar.trim() : existing.kamar,
+      tanggal_mulai:
+        updates.tanggal_mulai !== undefined
+          ? normalizeDateIndo(updates.tanggal_mulai)
+          : existing.tanggal_mulai,
+      jam_mulai:
+        updates.jam_mulai !== undefined
+          ? normalizeObservasiJam(updates.jam_mulai, true)
+          : existing.jam_mulai,
+      petugas_mulai:
+        updates.petugas_mulai !== undefined ? updates.petugas_mulai.trim() : existing.petugas_mulai,
+      diubah_pada: new Date().toISOString(),
+    };
+
+    this.observasiList[idx] = updated;
+    this.saveToLocalStorage([STORAGE_KEYS.OBSERVASI]);
+    this.notifyListeners();
+
+    if (typeof window !== 'undefined') {
+      void this.enqueueServerWrite('updateObservasiInfo', () =>
+        this.apiFetch(`/api/observasi/${encodeURIComponent(observasiId)}`, {
+          method: 'PUT',
+          body: JSON.stringify(updated),
+        })
+      );
+    }
+
+    this.logAudit('Ubah Info Observasi', `Memperbarui info observasi pasien ${updated.nama}`);
+    return updated;
+  }
+
+  public addObservasiLog(
+    observasiId: string,
+    input: {
+      tanggal?: string;
+      jam?: string;
+      tekanan_darah?: string;
+      suhu?: number | string;
+      nadi?: number | string;
+      pernapasan?: number | string;
+      spo2?: number | string;
+      keluhan?: string;
+      perkembangan?: string;
+      obat_id?: string;
+      jumlah_obat?: number | string;
+      satuan_obat?: string;
+      aturan_obat?: string;
+      resep_items?: ResepObatItem[];
+      petugas?: string;
+    }
+  ): ObservasiLogItem {
+    const obs = this.getObservasiById(observasiId);
+    if (!obs) {
+      throw new Error('Sesi observasi tidak ditemukan.');
+    }
+    if (!hasObservasiLogContent(input)) {
+      throw new Error('Isi minimal Tanda Vital (TTV), Keluhan pasien, Catatan Perkembangan, atau Pemakaian Obat.');
+    }
+
+    const logId = `obslog-${Date.now()}-${Math.random().toString(36).substring(2, 6)}`;
+    const normalizedMeds = this.normalizeObservasiLogMeds(logId, {
+      resep_items: input.resep_items,
+      obat_id: input.obat_id,
+      jumlah_obat: input.jumlah_obat,
+      satuan_obat: input.satuan_obat,
+      aturan_obat: input.aturan_obat,
+    });
+
+    const nowIso = new Date().toISOString();
+    const defaultPetugas =
+      (input.petugas || '').trim() ||
+      this.pengaturan.perawat_pemeriksa ||
+      this.pengaturan.dokter_penanggung_jawab ||
+      'Petugas Klinik';
+
+    const logItem: ObservasiLogItem = {
+      id: logId,
+      observasi_id: observasiId,
+      tanggal: input.tanggal ? normalizeDateIndo(input.tanggal) : getWitaDateIndo(),
+      jam: normalizeObservasiJam(input.jam, true),
+      tekanan_darah: input.tekanan_darah?.trim() || undefined,
+      suhu: parseVitalNumber(input.suhu, { min: 30, max: 45, integer: false }),
+      nadi: parseVitalNumber(input.nadi, { min: 20, max: 260, integer: true }),
+      pernapasan: parseVitalNumber(input.pernapasan, { min: 5, max: 80, integer: true }),
+      spo2: parseVitalNumber(input.spo2, { min: 40, max: 100, integer: true }),
+      keluhan: input.keluhan?.trim() || undefined,
+      perkembangan: input.perkembangan?.trim() || undefined,
+      ...normalizedMeds,
+      petugas: defaultPetugas,
+      dibuat_pada: nowIso,
+    };
+
+    this.adjustStockForObservasiLog(logItem, -1);
+    this.observasiLogsList.unshift(logItem);
+    this.saveToLocalStorage([STORAGE_KEYS.OBSERVASI_LOGS, STORAGE_KEYS.MASTER_OBAT]);
+    this.notifyListeners();
+
+    if (typeof window !== 'undefined') {
+      void this.enqueueServerWrite('addObservasiLog', () =>
+        this.apiFetch(`/api/observasi/${encodeURIComponent(observasiId)}/logs`, {
+          method: 'POST',
+          body: JSON.stringify(logItem),
+        })
+      );
+    }
+
+    this.logAudit(
+      'Catat Pemantauan Observasi',
+      `Mencatat pemantauan ${obs.nama} pada ${logItem.tanggal} ${logItem.jam} WITA`
+    );
+    return logItem;
+  }
+
+  public updateObservasiLog(
+    logId: string,
+    updates: {
+      tanggal?: string;
+      jam?: string;
+      tekanan_darah?: string;
+      suhu?: number | string;
+      nadi?: number | string;
+      pernapasan?: number | string;
+      spo2?: number | string;
+      keluhan?: string;
+      perkembangan?: string;
+      obat_id?: string;
+      jumlah_obat?: number | string;
+      satuan_obat?: string;
+      aturan_obat?: string;
+      resep_items?: ResepObatItem[];
+      petugas?: string;
+    }
+  ): ObservasiLogItem {
+    const idx = this.observasiLogsList.findIndex((l) => l.id === logId);
+    if (idx === -1) {
+      throw new Error('Catatan pemantauan tidak ditemukan.');
+    }
+    const existing = this.observasiLogsList[idx];
+
+    let nextMeds: {
+      resep_items?: ResepObatItem[];
+      obat_id?: string;
+      jumlah_obat?: number;
+      satuan_obat?: string;
+      aturan_obat?: string;
+    };
+    if (updates.resep_items !== undefined) {
+      nextMeds = this.normalizeObservasiLogMeds(logId, {
+        resep_items: updates.resep_items,
+      });
+    } else if (
+      updates.obat_id !== undefined ||
+      updates.jumlah_obat !== undefined ||
+      updates.satuan_obat !== undefined ||
+      updates.aturan_obat !== undefined
+    ) {
+      nextMeds = this.normalizeObservasiLogMeds(logId, {
+        obat_id: updates.obat_id !== undefined ? updates.obat_id : existing.obat_id,
+        jumlah_obat: updates.jumlah_obat !== undefined ? updates.jumlah_obat : existing.jumlah_obat,
+        satuan_obat: updates.satuan_obat !== undefined ? updates.satuan_obat : existing.satuan_obat,
+        aturan_obat: updates.aturan_obat !== undefined ? updates.aturan_obat : existing.aturan_obat,
+      });
+    } else {
+      nextMeds = this.normalizeObservasiLogMeds(logId, existing);
+    }
+
+    const nextCandidate = {
+      tekanan_darah:
+        updates.tekanan_darah !== undefined
+          ? updates.tekanan_darah.trim() || undefined
+          : existing.tekanan_darah,
+      suhu:
+        updates.suhu !== undefined
+          ? parseVitalNumber(updates.suhu, { min: 30, max: 45, integer: false })
+          : existing.suhu,
+      nadi:
+        updates.nadi !== undefined
+          ? parseVitalNumber(updates.nadi, { min: 20, max: 260, integer: true })
+          : existing.nadi,
+      pernapasan:
+        updates.pernapasan !== undefined
+          ? parseVitalNumber(updates.pernapasan, { min: 5, max: 80, integer: true })
+          : existing.pernapasan,
+      spo2:
+        updates.spo2 !== undefined
+          ? parseVitalNumber(updates.spo2, { min: 40, max: 100, integer: true })
+          : existing.spo2,
+      keluhan: updates.keluhan !== undefined ? updates.keluhan.trim() || undefined : existing.keluhan,
+      perkembangan:
+        updates.perkembangan !== undefined
+          ? updates.perkembangan.trim() || undefined
+          : existing.perkembangan,
+      ...nextMeds,
+    };
+
+    if (!hasObservasiLogContent(nextCandidate)) {
+      throw new Error('Isi minimal Tanda Vital (TTV), Keluhan pasien, Catatan Perkembangan, atau Pemakaian Obat.');
+    }
+
+    const parent = this.observasiList.find((o) => o.id === existing.observasi_id);
+    const isParentActive = !parent || !parent.dihapus;
+
+    const updated: ObservasiLogItem = {
+      ...existing,
+      ...nextCandidate,
+      tanggal: updates.tanggal ? normalizeDateIndo(updates.tanggal) : existing.tanggal,
+      jam: updates.jam !== undefined ? normalizeObservasiJam(updates.jam, true) : existing.jam,
+      petugas:
+        updates.petugas !== undefined ? updates.petugas.trim() || existing.petugas : existing.petugas,
+      diubah_pada: new Date().toISOString(),
+    };
+
+    if (isParentActive) {
+      this.adjustStockForObservasiLog(existing, 1);
+      this.adjustStockForObservasiLog(updated, -1);
+    }
+
+    this.observasiLogsList[idx] = updated;
+    this.saveToLocalStorage([STORAGE_KEYS.OBSERVASI_LOGS, STORAGE_KEYS.MASTER_OBAT]);
+    this.notifyListeners();
+
+    if (typeof window !== 'undefined') {
+      void this.enqueueServerWrite('updateObservasiLog', () =>
+        this.apiFetch(`/api/observasi/logs/${encodeURIComponent(logId)}`, {
+          method: 'PUT',
+          body: JSON.stringify(updated),
+        })
+      );
+    }
+
+    this.logAudit('Ubah Catatan Observasi', `Memperbarui catatan pemantauan ${updated.tanggal} ${updated.jam} WITA`);
+    return updated;
+  }
+
+  public deleteObservasiLog(logId: string): boolean {
+    const idx = this.observasiLogsList.findIndex((l) => l.id === logId);
+    if (idx === -1) return false;
+    const removed = this.observasiLogsList.splice(idx, 1)[0];
+    const parent = this.observasiList.find((o) => o.id === removed.observasi_id);
+    if (!parent || !parent.dihapus) {
+      this.adjustStockForObservasiLog(removed, 1);
+    }
+    this.saveToLocalStorage([STORAGE_KEYS.OBSERVASI_LOGS, STORAGE_KEYS.MASTER_OBAT]);
+    this.notifyListeners();
+
+    if (typeof window !== 'undefined') {
+      void this.enqueueServerWrite('deleteObservasiLog', () =>
+        this.apiFetch(`/api/observasi/logs/${encodeURIComponent(logId)}`, {
+          method: 'DELETE',
+        })
+      );
+    }
+
+    this.logAudit('Hapus Catatan Observasi', `Menghapus entri pemantauan ${removed.tanggal} ${removed.jam} WITA`);
+    return true;
+  }
+
+  public finishObservasi(
+    observasiId: string,
+    params: {
+      hasil_akhir: ObservasiHasilAkhir;
+      catatan_akhir?: string;
+      tanggal_selesai?: string;
+      jam_selesai?: string;
+      petugas_selesai?: string;
+    }
+  ): ObservasiItem {
+    const idx = this.observasiList.findIndex((o) => o.id === observasiId && !o.dihapus);
+    if (idx === -1) {
+      throw new Error('Data sesi observasi tidak ditemukan.');
+    }
+    const normalizedOutcome = normalizeObservasiHasil(params.hasil_akhir);
+    if (!normalizedOutcome) {
+      throw new Error(`Hasil akhir wajib dipilih (${OBSERVASI_HASIL_OPTIONS.join(', ')}).`);
+    }
+
+    const existing = this.observasiList[idx];
+    const nowIso = new Date().toISOString();
+    const defaultPetugas =
+      (params.petugas_selesai || '').trim() ||
+      this.pengaturan.dokter_penanggung_jawab ||
+      this.pengaturan.perawat_pemeriksa ||
+      'Petugas Klinik';
+
+    const updated: ObservasiItem = {
+      ...existing,
+      status: 'selesai',
+      hasil_akhir: normalizedOutcome,
+      catatan_akhir: params.catatan_akhir?.trim() || undefined,
+      tanggal_selesai: params.tanggal_selesai
+        ? normalizeDateIndo(params.tanggal_selesai)
+        : getWitaDateIndo(),
+      jam_selesai: normalizeObservasiJam(params.jam_selesai, true),
+      petugas_selesai: defaultPetugas,
+      diubah_pada: nowIso,
+    };
+
+    this.observasiList[idx] = updated;
+    this.saveToLocalStorage([STORAGE_KEYS.OBSERVASI]);
+    this.notifyListeners();
+
+    if (typeof window !== 'undefined') {
+      void this.enqueueServerWrite('finishObservasi', () =>
+        this.apiFetch(`/api/observasi/${encodeURIComponent(observasiId)}/selesai`, {
+          method: 'POST',
+          body: JSON.stringify({
+            hasil_akhir: updated.hasil_akhir,
+            catatan_akhir: updated.catatan_akhir,
+            tanggal_selesai: updated.tanggal_selesai,
+            jam_selesai: updated.jam_selesai,
+            petugas_selesai: updated.petugas_selesai,
+          }),
+        })
+      );
+    }
+
+    this.logAudit(
+      'Selesai Observasi Pasien',
+      `Menutup observasi ${updated.nama} dengan hasil akhir: ${updated.hasil_akhir}`
+    );
+    return updated;
+  }
+
+  public deleteObservasi(observasiId: string): boolean {
+    const idx = this.observasiList.findIndex((o) => o.id === observasiId);
+    if (idx === -1) return false;
+    const removed = this.observasiList.splice(idx, 1)[0];
+    const removedLogs = this.observasiLogsList.filter((l) => l.observasi_id === observasiId);
+    if (!removed.dihapus) {
+      for (const log of removedLogs) {
+        this.adjustStockForObservasiLog(log, 1);
+      }
+    }
+    this.observasiLogsList = this.observasiLogsList.filter((l) => l.observasi_id !== observasiId);
+    this.saveToLocalStorage([
+      STORAGE_KEYS.OBSERVASI,
+      STORAGE_KEYS.OBSERVASI_LOGS,
+      STORAGE_KEYS.MASTER_OBAT,
+    ]);
+    this.notifyListeners();
+
+    if (typeof window !== 'undefined') {
+      void this.enqueueServerWrite('deleteObservasi', () =>
+        this.apiFetch(`/api/observasi/${encodeURIComponent(observasiId)}`, {
+          method: 'DELETE',
+        })
+      );
+    }
+
+    this.logAudit('Hapus Sesi Observasi', `Menghapus data observasi pasien ${removed.nama}`);
+    return true;
+  }
+}
+
+export function inferModePemakaianFromFields(
+  nama: string,
+  satuanTerkecil: string,
+  kekuatan = ''
+): 'standar' | 'tetes' | 'oles' | 'suntik' {
+  const unit = (satuanTerkecil || '').trim().toLowerCase();
+  const n = (nama || '').trim().toLowerCase();
+  if (unit === 'tube') return 'oles';
+  if (unit === 'botol' && (n.includes('tetes') || n.includes('insto'))) return 'tetes';
+  if (unit === 'vial' && !isInfusOrFluidObat({ nama, kekuatan })) return 'suntik';
+  return 'standar';
+}
+
+export function normalizeMasterObatRecord(obat: MasterObatItem): MasterObatItem {
+  const isVialCandidate = isVialSuntikCandidate(obat);
+  const rawMode = obat.mode_pemakaian;
+  let modePemakaian: 'standar' | 'tetes' | 'oles' | 'suntik' =
+    rawMode === 'tetes' || rawMode === 'oles' || rawMode === 'suntik' || rawMode === 'standar'
+      ? rawMode
+      : inferModePemakaianFromFields(obat.nama, obat.satuan_terkecil, obat.kekuatan);
+  if (isVialCandidate && modePemakaian === 'standar') {
+    modePemakaian = 'suntik';
+  }
+  const effectiveMl = resolveEffectiveVialMl({
+    ...obat,
+    mode_pemakaian: modePemakaian,
+  });
+  return {
+    ...obat,
+    mode_pemakaian: modePemakaian,
+    isi_per_vial_ml: effectiveMl > 0 ? effectiveMl : (obat.isi_per_vial_ml ?? 0),
+  };
+}
+
+export function getEffectiveModePemakaian(
+  obat?: Pick<MasterObatItem, 'nama' | 'kekuatan' | 'satuan_terkecil' | 'mode_pemakaian'> | null
+): 'standar' | 'tetes' | 'oles' | 'suntik' {
+  if (!obat) return 'standar';
+  if (isVialSuntikCandidate(obat)) return 'suntik';
+  if (
+    obat.mode_pemakaian === 'tetes' ||
+    obat.mode_pemakaian === 'oles' ||
+    obat.mode_pemakaian === 'standar' ||
+    obat.mode_pemakaian === 'suntik'
+  ) {
+    return obat.mode_pemakaian;
+  }
+  return inferModePemakaianFromFields(obat.nama, obat.satuan_terkecil, obat.kekuatan);
+}
+
+export function isCairanInfusObat(
+  obat?: Pick<MasterObatItem, 'nama' | 'kekuatan'> | null
+): boolean {
+  if (!obat) return false;
+  const full = `${obat.nama || ''} ${obat.kekuatan || ''}`.toLowerCase();
+  return full.includes('cairan infus');
+}
+
+export function isSpuitObat(
+  obat?: Pick<MasterObatItem, 'nama'> | null
+): boolean {
+  if (!obat) return false;
+  return (obat.nama || '').toLowerCase().includes('spuit');
+}
+
+export function isInjeksiObat(
+  obat?: Pick<MasterObatItem, 'nama' | 'kekuatan' | 'satuan_terkecil'> | null
+): boolean {
+  if (!obat) return false;
+  const full = `${obat.nama || ''} ${obat.kekuatan || ''}`.toLowerCase();
+  if (full.includes('infus')) return false;
+  const unit = (obat.satuan_terkecil || '').trim().toLowerCase();
+  return full.includes('injeksi') || unit === 'ampul' || unit === 'vial';
+}
+
+export function sortSpuitObatList<T extends Pick<MasterObatItem, 'nama' | 'kekuatan'>>(
+  list: T[]
+): T[] {
+  const extractSize = (kekuatan: string): number => {
+    const match = (kekuatan || '').replace(',', '.').match(/\d+(?:\.\d+)?/);
+    return match ? parseFloat(match[0]) : 999;
+  };
+  return [...list].sort((a, b) => {
+    const diff = extractSize(a.kekuatan) - extractSize(b.kekuatan);
+    if (diff !== 0) return diff;
+    return (a.kekuatan || '').localeCompare(b.kekuatan || '');
+  });
 }
 
 export function formatSetaraKotak(
   total: number,
   isiPerKotak: number,
   satuan: string,
-  isiPerStrip = 0
+  isiPerStrip = 0,
+  isiPerVialMl = 0
 ): string {
-  const safeTotal = Math.max(0, Math.round(Number(total) || 0));
+  const vialMl = Number(isiPerVialMl) || 0;
+  if (vialMl > 0 && (satuan || '').trim().toLowerCase() !== 'ml') {
+    return formatVialDanMl(total, vialMl, satuan, {
+      includeKotak: isiPerKotak > 1,
+      isiPerKotak,
+    });
+  }
+
+  const rawTotal = roundQty(Number(total) || 0, 4);
+  const safeTotal = Math.max(0, rawTotal);
   const kotakSize = Math.round(Number(isiPerKotak) || 0);
   const stripSize = Math.round(Number(isiPerStrip) || 0);
+
+  if (Math.abs(safeTotal - Math.round(safeTotal)) > 1e-4) {
+    return `${formatDecimalId(safeTotal, 2)} ${satuan}`;
+  }
 
   const hasKotak = kotakSize > 0;
   const hasStrip = stripSize > 1 && (!hasKotak || stripSize < kotakSize);
 
-  let remaining = safeTotal;
+  let remaining = Math.round(safeTotal);
   const parts: string[] = [];
 
   if (hasKotak) {

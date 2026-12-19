@@ -43,6 +43,14 @@
     color: inherit;
   }
 
+  .font-mono {
+    font-variant-numeric: tabular-nums;
+  }
+
+  h1, h2 {
+    text-wrap: balance;
+  }
+
   * {
     scrollbar-color: var(--app-scroll) transparent;
   }
@@ -139,22 +147,6 @@
     page-break-after: auto;
     break-after: auto;
   }
-
-  body.medical-record-printing > *:not(#medical-record-print-root) {
-    display: none !important;
-  }
-  body.medical-record-printing #medical-record-print-root {
-    display: block !important;
-    position: static !important;
-    width: 100% !important;
-    background: #ffffff !important;
-    color: #0f172a !important;
-    page: medical-record-a4;
-  }
-  body.medical-record-printing #medical-record-print-root .mr-break-avoid {
-    break-inside: avoid;
-    page-break-inside: avoid;
-  }
 }
 
 @page laporan-letter {
@@ -165,9 +157,4 @@
 @page laporan-a4 {
   size: A4;
   margin: 0;
-}
-
-@page medical-record-a4 {
-  size: A4 portrait;
-  margin: 12mm 14mm;
 }

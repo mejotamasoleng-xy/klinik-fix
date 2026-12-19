@@ -54,6 +54,14 @@ export interface WbpItem {
   dasar_pbi?: string;
   catatan_penggabungan?: string;
   perlu_dicek?: boolean; // Flagged when missing from recent SIDB update
+  status_arsip?: 'aktif' | 'arsip';
+  alasan_arsip?: 'Bebas' | 'Pindah' | '';
+  tanggal_arsip?: string; // dd/mm/yyyy
+  catatan_arsip?: string;
+  kamar_sejak?: string; // ISO timestamp (kosong untuk data lama)
+  catatan_kamar_11?: string;
+  catatan_kamar_11_pada?: string;
+  catatan_kamar_11_oleh?: string;
   sumber_update?: string;
   terakhir_diperbarui?: string;
   dibuat_pada?: string;
@@ -62,6 +70,7 @@ export interface WbpItem {
 export interface KunjunganItem {
   id: string;
   tanggal: string; // dd/mm/yyyy
+  jam_kunjungan?: string; // HH:mm WITA (otomatis terisi saat Input Harian dibuat)
   wbp_id: string;
   nama: string;
   nik?: string;
@@ -91,6 +100,8 @@ export interface ArchiveYearSummary {
   activeCount: number;
   archivedCount: number;
   deletedCount: number;
+  mutasiActiveCount?: number;
+  mutasiArchivedCount?: number;
 }
 
 export interface CalculatedKunjungan extends KunjunganItem {
@@ -151,6 +162,8 @@ export interface SidbUpdateHistory {
   wbp_ditandai_cek: number;
 }
 
+export type ModePemakaianObat = 'standar' | 'tetes' | 'oles' | 'suntik';
+
 export interface MasterObatItem {
   id: string;
   nama: string; // e.g. Paracetamol
@@ -158,9 +171,30 @@ export interface MasterObatItem {
   satuan_terkecil: string; // tablet, kapsul, botol, tube, ampul, vial, sachet, ml, gram, etc.
   isi_per_kotak: number; // integer > 0
   isi_per_strip?: number; // integer >= 0 (0 = tidak dikemas per strip, misal sirup/tube)
+  isi_per_vial_ml?: number; // volume ml per 1 vial/ampul (> 0 untuk mode suntik per ml)
+  stok_saat_ini?: number; // saldo stok saat ini dalam satuan_terkecil (mendukung desimal untuk vial parsial)
+  stok_minimum?: number; // batas peringatan menipis (>= 0, default 10)
+  mode_pemakaian?: ModePemakaianObat; // standar | tetes | oles | suntik
   aktif: boolean;
   dibuat_pada?: string;
   diubah_pada?: string;
+}
+
+export interface StokMutasiItem {
+  id: string;
+  obat_id: string;
+  tipe: 'masuk' | 'opname' | 'pakai_klinik';
+  jumlah_perubahan: number;
+  saldo_sebelum: number;
+  saldo_sesudah: number;
+  tanggal: string; // dd/mm/yyyy
+  keterangan?: string;
+  arsip?: boolean;
+  arsip_tahun?: number;
+  dibuat_pada?: string;
+  // enriched helper fields:
+  obat_nama?: string;
+  satuan_terkecil?: string;
 }
 
 export interface ResepObatItem {
@@ -170,10 +204,13 @@ export interface ResepObatItem {
   jumlah_per_minum?: number; // e.g. 0.5 (boleh desimal)
   frekuensi_per_hari?: number; // e.g. 3 (untuk 3 x 1)
   lama_hari?: number; // e.g. 5
-  jumlah_diberikan: number; // wajib > 0 dalam satuan_terkecil
+  jumlah_diberikan: number; // wajib > 0 dalam satuan_terkecil atau satuan_pemberian (boleh desimal untuk ml)
+  satuan_pemberian?: string; // misal: tetes / oles / ml; jika kosong gunakan satuan_terkecil
+  potong_stok?: boolean; // default true; false untuk pemakaian tetes/oles di klinik
   aturan_pakai?: string; // sesudah makan, sebelum makan, sebelum tidur, bila perlu, dll
   catatan?: string;
   is_manual_edited?: boolean; // penanda jika diubah manual
+  is_auto_bundle?: boolean; // penanda UI sementara untuk paket otomatis Cairan Infus
   // enriched helper fields:
   nama_obat?: string;
   obat_nama?: string;
@@ -183,4 +220,128 @@ export interface ResepObatItem {
   satuan?: string;
   isi_per_kotak?: number;
   isi_per_strip?: number;
+  isi_per_vial_ml?: number;
 }
+
+export type ObservasiStatus = 'aktif' | 'selesai';
+export type ObservasiHasilAkhir = 'Membaik' | 'Rawat Jalan' | 'Rujuk';
+
+export interface ObservasiLogItem {
+  id: string;
+  observasi_id: string;
+  tanggal: string; // dd/mm/yyyy
+  jam: string; // HH:mm WITA
+  tekanan_darah?: string;
+  suhu?: number;
+  nadi?: number;
+  pernapasan?: number;
+  spo2?: number;
+  keluhan?: string;
+  perkembangan?: string;
+  obat_id?: string;
+  jumlah_obat?: number;
+  satuan_obat?: string;
+  aturan_obat?: string;
+  nama_obat?: string;
+  kekuatan?: string;
+  resep_items?: ResepObatItem[];
+  petugas?: string;
+  dibuat_pada: string;
+  diubah_pada?: string;
+}
+
+export interface ObservasiItem {
+  id: string;
+  wbp_id?: string;
+  kunjungan_id?: string;
+  nama: string;
+  nik?: string;
+  kamar?: string;
+  tanggal_mulai: string; // dd/mm/yyyy
+  jam_mulai: string; // HH:mm WITA
+  alasan_observasi: string;
+  diagnosa_awal?: string;
+  status: ObservasiStatus;
+  hasil_akhir?: ObservasiHasilAkhir;
+  catatan_akhir?: string;
+  tanggal_selesai?: string;
+  jam_selesai?: string;
+  petugas_mulai?: string;
+  petugas_selesai?: string;
+  dihapus?: boolean;
+  dibuat_pada: string;
+  diubah_pada?: string;
+}
+
+export type AppRole = 'klinik' | 'kamtib';
+
+export type KamtibRoomMoveSource = 'manual' | 'massal' | 'sidb' | 'klinik';
+
+export interface KamtibWbpItem {
+  id: string;
+  no: number;
+  nik: string;
+  no_reg_instansi: string;
+  nama: string;
+  jenis_kelamin: 'Laki-laki' | 'Perempuan';
+  tempat_lahir: string;
+  tanggal_lahir: string;
+  alamat: string;
+  pekerjaan?: string;
+  jenis_kejahatan: string;
+  kategori: 'Narapidana' | 'Tahanan' | string;
+  lama_pidana?: string;
+  tanggal_masuk?: string;
+  tgl_ekspirasi?: string;
+  blok: string;
+  kamar: string;
+  kamar_sidb: string;
+  lokasi_sel?: string;
+  status_data: string;
+  perlu_dicek?: boolean;
+  status_arsip?: 'aktif' | 'arsip';
+  alasan_arsip?: 'Bebas' | 'Pindah' | '';
+  tanggal_arsip?: string; // dd/mm/yyyy
+  catatan_arsip?: string;
+  kamar_sejak?: string; // ISO timestamp (kosong untuk data lama)
+  catatan_kamar_11?: string;
+  catatan_kamar_11_pada?: string;
+  catatan_kamar_11_oleh?: string;
+  sumber_update?: string;
+  terakhir_diperbarui?: string;
+  dibuat_pada?: string;
+}
+
+export interface RiwayatPindahKamarItem {
+  id: string;
+  wbp_id?: string | null;
+  nama_wbp: string;
+  nik?: string;
+  blok_lama: string;
+  kamar_lama: string;
+  blok_baru: string;
+  kamar_baru: string;
+  sumber: KamtibRoomMoveSource;
+  catatan?: string;
+  petugas: string;
+  tanggal: string; // dd/mm/yyyy
+  jam: string; // HH:mm WITA
+  waktu: string; // ISO string
+}
+
+export interface PelanggaranWbpItem {
+  id: string;
+  wbp_id?: string | null;
+  nama_wbp: string;
+  nik?: string;
+  kamar?: string;
+  blok?: string;
+  tanggal: string; // dd/mm/yyyy
+  keterangan: string;
+  petugas: string;
+  dibuat_pada: string;
+  diubah_pada?: string;
+}
+
+export type WbpArchiveReason = 'Bebas' | 'Pindah';
+

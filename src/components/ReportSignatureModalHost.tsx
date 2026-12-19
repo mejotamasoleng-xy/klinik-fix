@@ -18,10 +18,15 @@ import {
   resolveSignatureWithDefaults,
   saveSignatureDefaults,
 } from '../lib/pdfReport';
+import {
+  exportReportToWordDirect,
+  registerWordSignaturePromptHandler,
+} from '../lib/wordReport';
 
 export default function ReportSignatureModalHost() {
   const [pendingRequest, setPendingRequest] = useState<SignaturePromptRequest | null>(null);
   const [sigForm, setSigForm] = useState<Required<SignatureConfig>>({
+    portal: 'klinik',
     showLeft: true,
     leftTitle: 'Mengetahui,',
     leftRole: 'Kepala Lembaga Pemasyarakatan Kelas IIB Dompu',
@@ -44,6 +49,7 @@ export default function ReportSignatureModalHost() {
     };
 
     registerSignaturePromptHandler(openPrompt);
+    registerWordSignaturePromptHandler(openPrompt);
     (window as any).__klinikSignaturePromptReady = true;
 
     const handleCustomEvent = (e: Event) => {
@@ -56,6 +62,7 @@ export default function ReportSignatureModalHost() {
 
     return () => {
       registerSignaturePromptHandler(null);
+      registerWordSignaturePromptHandler(null);
       (window as any).__klinikSignaturePromptReady = false;
       window.removeEventListener(SIGNATURE_PROMPT_EVENT, handleCustomEvent);
     };
@@ -76,19 +83,28 @@ export default function ReportSignatureModalHost() {
   if (!pendingRequest) return null;
 
   const buildFinalOptions = (): CleanReportOptions => {
+    const portal = pendingRequest.options.signature?.portal === 'kamtib' ? 'kamtib' : 'klinik';
+    const fallbackRightNip =
+      portal === 'kamtib'
+        ? 'Seksi Kamtib Lapas Kelas IIB Dompu'
+        : 'Klinik Pratama Lapas Kelas IIB Dompu';
     if (rememberAsDefault) {
-      saveSignatureDefaults({
-        leftTitle: sigForm.leftTitle,
-        leftName: sigForm.leftName,
-        leftNip: sigForm.leftNip,
-        rightName: sigForm.rightName,
-        rightNip: sigForm.rightNip,
-      });
+      saveSignatureDefaults(
+        {
+          leftTitle: sigForm.leftTitle,
+          leftName: sigForm.leftName,
+          leftNip: sigForm.leftNip,
+          rightName: sigForm.rightName,
+          rightNip: sigForm.rightNip,
+        },
+        portal
+      );
     }
 
     return {
       ...pendingRequest.options,
       signature: {
+        portal,
         showLeft: sigForm.showLeft,
         leftTitle: sigForm.leftTitle.trim() || 'Mengetahui,',
         leftRole: sigForm.leftRole.trim(),
@@ -97,7 +113,7 @@ export default function ReportSignatureModalHost() {
         rightDate: sigForm.rightDate.trim() || `Dompu, ${getDefaultIndoDate()}`,
         rightRole: sigForm.rightRole.trim(),
         rightName: sigForm.rightName.trim() || '( .................................................... )',
-        rightNip: sigForm.rightNip.trim() || 'Klinik Pratama Lapas Kelas IIB Dompu',
+        rightNip: sigForm.rightNip.trim() || fallbackRightNip,
       },
     };
   };
@@ -113,6 +129,17 @@ export default function ReportSignatureModalHost() {
     }
   };
 
+  const handleConfirmWord = async () => {
+    setIsExporting(true);
+    try {
+      const finalOptions = buildFinalOptions();
+      setPendingRequest(null);
+      await exportReportToWordDirect(finalOptions);
+    } finally {
+      setIsExporting(false);
+    }
+  };
+
   const handleConfirmPrint = () => {
     const finalOptions = buildFinalOptions();
     setPendingRequest(null);
@@ -120,14 +147,18 @@ export default function ReportSignatureModalHost() {
   };
 
   const handleResetDots = () => {
-    clearSavedSignatureDefaults();
+    const portal = pendingRequest.options.signature?.portal === 'kamtib' ? 'kamtib' : 'klinik';
+    clearSavedSignatureDefaults(portal);
     setSigForm((prev) => ({
       ...prev,
       leftTitle: 'Mengetahui,',
       leftName: '( .................................................... )',
       leftNip: 'NIP. .................................................',
       rightName: '( .................................................... )',
-      rightNip: 'Klinik Pratama Lapas Kelas IIB Dompu',
+      rightNip:
+        portal === 'kamtib'
+          ? 'Seksi Kamtib Lapas Kelas IIB Dompu'
+          : 'Klinik Pratama Lapas Kelas IIB Dompu',
     }));
   };
 
@@ -148,10 +179,15 @@ export default function ReportSignatureModalHost() {
             </div>
             <div className="min-w-0">
               <h3 id="signature-editor-title" className="text-sm font-bold text-slate-900 dark:text-white truncate">
-                Edit Footer Tanda Tangan Sebelum {pendingRequest.mode === 'pdf' ? 'Unduh PDF' : 'Cetak'}
+                Edit Footer Tanda Tangan Sebelum{' '}
+                {pendingRequest.mode === 'pdf'
+                  ? 'Unduh PDF'
+                  : pendingRequest.mode === 'docx'
+                    ? 'Unduh Word (.docx)'
+                    : 'Cetak'}
               </h3>
               <p className="text-[11px] text-slate-500 dark:text-slate-400 truncate">
-                {pendingRequest.options.title} · A4{' '}
+                {pendingRequest.options.title} · {pendingRequest.options.paperSize === 'f4' ? 'F4' : 'A4'}{' '}
                 {pendingRequest.options.orientation === 'landscape' ? 'Landscape' : 'Portrait'}
               </p>
             </div>
@@ -367,7 +403,7 @@ export default function ReportSignatureModalHost() {
             type="button"
             disabled={isExporting}
             onClick={handleConfirmPrint}
-            className={`flex-1 sm:flex-initial justify-center px-4 py-2.5 sm:py-2 text-xs font-bold rounded-lg flex items-center gap-1.5 transition-colors shadow-xs ${
+            className={`flex-1 sm:flex-initial justify-center px-4 py-2.5 sm:py-2 text-xs font-bold rounded-lg flex items-center gap-1.5 transition-colors shadow-xs whitespace-nowrap shrink-0 ${
               pendingRequest.mode === 'print'
                 ? 'bg-teal-700 hover:bg-teal-800 text-white'
                 : 'bg-slate-200 hover:bg-slate-300 dark:bg-slate-700 dark:hover:bg-slate-600 text-slate-800 dark:text-white'
@@ -380,8 +416,22 @@ export default function ReportSignatureModalHost() {
           <button
             type="button"
             disabled={isExporting}
+            onClick={() => void handleConfirmWord()}
+            className={`flex-1 sm:flex-initial justify-center px-4 py-2.5 sm:py-2 text-xs font-bold rounded-lg flex items-center gap-1.5 transition-colors shadow-xs whitespace-nowrap shrink-0 ${
+              pendingRequest.mode === 'docx'
+                ? 'bg-indigo-700 hover:bg-indigo-800 text-white'
+                : 'bg-indigo-600/90 hover:bg-indigo-700 text-white'
+            }`}
+          >
+            {pendingRequest.mode === 'docx' ? <Check className="w-3.5 h-3.5" /> : <Download className="w-3.5 h-3.5" />}
+            <span>{isExporting ? 'Membuat Dokumen...' : 'Unduh Word (.docx)'}</span>
+          </button>
+
+          <button
+            type="button"
+            disabled={isExporting}
             onClick={() => void handleConfirmPdf()}
-            className={`flex-1 sm:flex-initial justify-center px-4 py-2.5 sm:py-2 text-xs font-bold rounded-lg flex items-center gap-1.5 transition-colors shadow-xs ${
+            className={`flex-1 sm:flex-initial justify-center px-4 py-2.5 sm:py-2 text-xs font-bold rounded-lg flex items-center gap-1.5 transition-colors shadow-xs whitespace-nowrap shrink-0 ${
               pendingRequest.mode === 'pdf'
                 ? 'bg-rose-700 hover:bg-rose-800 text-white'
                 : 'bg-rose-600/90 hover:bg-rose-700 text-white'

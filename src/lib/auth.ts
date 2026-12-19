@@ -3,6 +3,8 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+import type { AppRole } from '../types';
+
 const SESSION_STORAGE_KEY = 'klinik_dompu_auth_session';
 const FAILED_ATTEMPTS_KEY = 'klinik_dompu_auth_lockout';
 export const AUTH_CHANGED_EVENT = 'klinik:auth-changed';
@@ -10,6 +12,8 @@ export const AUTH_CHANGED_EVENT = 'klinik:auth-changed';
 export interface AuthState {
   isAuthenticated: boolean;
   username: string;
+  role: AppRole;
+  displayName?: string;
   token: string;
   expiresAt: number;
   loginTime: number;
@@ -21,11 +25,11 @@ export interface LockoutState {
   lockedUntil: number; // timestamp in ms
 }
 
-function dispatchAuthChanged(isAuthenticated: boolean, reason?: string) {
+function dispatchAuthChanged(isAuthenticated: boolean, role?: AppRole, reason?: string) {
   if (typeof window === 'undefined') return;
   window.dispatchEvent(
     new CustomEvent(AUTH_CHANGED_EVENT, {
-      detail: { isAuthenticated, reason },
+      detail: { isAuthenticated, role, reason },
     })
   );
 }
@@ -74,7 +78,7 @@ export async function loginWithCredentials(
   usernameInput: string,
   passwordInput: string,
   rememberMe: boolean
-): Promise<{ success: boolean; message?: string }> {
+): Promise<{ success: boolean; role?: AppRole; message?: string }> {
   const lockout = getLockoutState();
   const now = Date.now();
   if (lockout.lockedUntil && lockout.lockedUntil > now) {
@@ -115,9 +119,12 @@ export async function loginWithCredentials(
     }
 
     resetFailedAttempts();
+    const role: AppRole = data.role === 'kamtib' ? 'kamtib' : 'klinik';
     const session: AuthState = {
       isAuthenticated: true,
       username: data.username || cleanUser,
+      role,
+      displayName: typeof data.displayName === 'string' ? data.displayName : undefined,
       token: String(data.token),
       expiresAt: Number(data.expiresAt) || now + (rememberMe ? 30 * 24 * 60 * 60 * 1000 : 24 * 60 * 60 * 1000),
       loginTime: now,
@@ -134,12 +141,12 @@ export async function loginWithCredentials(
       sessionStorage.setItem(SESSION_STORAGE_KEY, JSON.stringify(session));
     }
 
-    dispatchAuthChanged(true, 'login');
-    return { success: true };
+    dispatchAuthChanged(true, role, 'login');
+    return { success: true, role };
   } catch {
     return {
       success: false,
-      message: 'Tidak dapat menghubungi server klinik. Periksa koneksi jaringan Anda.',
+      message: 'Tidak dapat menghubungi server. Periksa koneksi jaringan Anda.',
     };
   }
 }
@@ -169,9 +176,12 @@ export function getCurrentSession(): AuthState | null {
       return null;
     }
 
+    const role: AppRole = parsed.role === 'kamtib' ? 'kamtib' : 'klinik';
     return {
       isAuthenticated: true,
-      username: parsed.username || 'klinik',
+      username: parsed.username || (role === 'kamtib' ? 'kamtib' : 'klinik'),
+      role,
+      displayName: parsed.displayName,
       token: parsed.token,
       expiresAt,
       loginTime: parsed.loginTime || now,
@@ -180,6 +190,10 @@ export function getCurrentSession(): AuthState | null {
   } catch {
     return null;
   }
+}
+
+export function getCurrentRole(): AppRole | null {
+  return getCurrentSession()?.role || null;
 }
 
 export function getAuthToken(): string | null {
@@ -193,6 +207,6 @@ export function logoutSession(reason?: string) {
   } catch {
     // ignore
   }
-  dispatchAuthChanged(false, reason);
+  dispatchAuthChanged(false, undefined, reason);
 }
 

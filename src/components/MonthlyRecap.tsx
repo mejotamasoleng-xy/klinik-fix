@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import React, { useState, useMemo } from 'react';
+import React, { useState, useMemo, useEffect } from 'react';
 import {
   FileSpreadsheet,
   Download,
@@ -15,10 +15,15 @@ import {
   Info,
   Sparkles,
   Layers,
+  Archive,
 } from 'lucide-react';
+import PageHeader from './ui/PageHeader';
+import KpiStrip from './ui/KpiStrip';
 import { exportRekapBulananToExcel } from '../lib/excelExport';
 import { parseDate, store, determineBlokByKamar, useStoreSync, getWitaDateParts } from '../lib/storage';
 import { copyToClipboard, showToast } from '../lib/feedback';
+import { buildMonthlyRecapTsv } from '../lib/monthlyRecapUtils';
+import { matchesPreparedTextQuery, normalizeSearchText, prepareSearchQuery } from '../lib/patientSearch';
 
 export interface ExcelCategoryGroup {
   kategori: string;
@@ -196,14 +201,20 @@ export const EXACT_88_DISEASES = EXACT_88_EXCEL_CATEGORIES.flatMap((c) =>
   }))
 );
 
+const EXACT_88_BY_LOWER = new Map(
+  EXACT_88_DISEASES.map((d) => [d.penyakit.trim().toLowerCase(), d])
+);
+const EXACT_88_BY_EXACT = new Map(EXACT_88_DISEASES.map((d) => [d.penyakit, d]));
+
 export default function MonthlyRecap() {
-  useStoreSync();
+  const storeVersion = useStoreSync();
   const initialWita = getWitaDateParts();
   const [selectedMonth, setSelectedMonth] = useState<number>(initialWita.month);
   const [selectedYear, setSelectedYear] = useState<number>(initialWita.year);
   const [copySuccess, setCopySuccess] = useState<string | null>(null);
   const [displayMode, setDisplayMode] = useState<'pure_excel' | 'detailed'>('pure_excel');
   const [searchPatient, setSearchPatient] = useState('');
+  const [isLoadingArchive, setIsLoadingArchive] = useState(false);
 
   const months = [
     'Januari', 'Februari', 'Maret', 'April', 'Mei', 'Juni',
@@ -214,13 +225,45 @@ export default function MonthlyRecap() {
   const periodeLabel = `${monthName} ${selectedYear}`;
   const headerNamaPasien = `NAMA PASIEN - ${periodeLabel.toUpperCase()}`;
 
-  const allVisits = store.getCalculatedKunjungan(false);
+  const yearHasArchive = store.hasArchivedDataForYear(selectedYear);
+
+  useEffect(() => {
+    if (!yearHasArchive || store.isArchiveYearLoaded(selectedYear)) {
+      setIsLoadingArchive(false);
+      return;
+    }
+    let cancelled = false;
+    setIsLoadingArchive(true);
+    void store.ensureArchiveYearLoaded(selectedYear).finally(() => {
+      if (!cancelled) setIsLoadingArchive(false);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [selectedYear, yearHasArchive, storeVersion]);
+
+  const yearOptions = useMemo(() => {
+    const years = new Set<number>([
+      initialWita.year - 2,
+      initialWita.year - 1,
+      initialWita.year,
+      initialWita.year + 1,
+      selectedYear,
+    ]);
+    store.getArchiveYearSummaries().forEach((row) => years.add(row.year));
+    return Array.from(years).sort((a, b) => b - a);
+  }, [initialWita.year, selectedYear, storeVersion]);
+
+  const allVisits = useMemo(
+    () => store.getCalculatedKunjunganForYears([selectedYear], false),
+    [selectedYear, storeVersion]
+  );
 
   // Normalize disease name for matching between input and 88 columns
   const normalizeDisease = (name: string): string => {
     const clean = name.trim().toLowerCase();
     if (clean === 'hipertensi' || clean === 'hpertensi') return 'HPERTENSI';
-    const found = EXACT_88_DISEASES.find((d) => d.penyakit.trim().toLowerCase() === clean);
+    const found = EXACT_88_BY_LOWER.get(clean);
     return found ? found.penyakit : name.trim();
   };
 
@@ -284,7 +327,7 @@ export default function MonthlyRecap() {
         if (rawName && rawName !== 'CEK REFERENSI') {
           const matchedName = normalizeDisease(rawName);
           if (!pEntry.counts[matchedName]) {
-            const meta = EXACT_88_DISEASES.find((d) => d.penyakit === matchedName);
+            const meta = EXACT_88_BY_EXACT.get(matchedName);
             const jenis = meta ? meta.jenis : ((p.jenis || 'Tidak Menular') as 'Menular' | 'Tidak Menular');
             pEntry.counts[matchedName] = 1;
             pEntry.totalSemuaKasus++;
@@ -298,17 +341,26 @@ export default function MonthlyRecap() {
       });
     });
 
-    return Array.from(map.values()).sort((a, b) => a.nama.localeCompare(b.nama));
+    return Array.from(map.values()).sort((a, b) => a.nama.localeCompare(b.nama, 'id'));
   }, [monthVisits]);
+
+  const indexedPatientMatrix = useMemo(
+    () =>
+      fullPatientMatrix.map((p) => ({
+        row: p,
+        searchText: normalizeSearchText(`${p.nama} ${p.kamar} ${p.blok}`),
+      })),
+    [fullPatientMatrix]
+  );
 
   // Filtered matrix for table search view
   const patientMatrix = useMemo(() => {
-    const q = searchPatient.trim().toLowerCase();
-    if (!q) return fullPatientMatrix;
-    return fullPatientMatrix.filter(
-      (p) => p.nama.toLowerCase().includes(q) || p.kamar.toLowerCase().includes(q)
-    );
-  }, [fullPatientMatrix, searchPatient]);
+    const pq = prepareSearchQuery(searchPatient);
+    if (!pq.norm) return fullPatientMatrix;
+    return indexedPatientMatrix
+      .filter((item) => matchesPreparedTextQuery(item.searchText, pq))
+      .map((item) => item.row);
+  }, [fullPatientMatrix, indexedPatientMatrix, searchPatient]);
 
   // Full-month Bottom Totals per Disease (Total Kasus & Pasien Unik) computed BEFORE search filter
   const {
@@ -362,60 +414,17 @@ export default function MonthlyRecap() {
   // GENERATE EXACT TSV FOR 1-CLICK COPY-PASTE INTO GOOGLE SHEETS (uses full month matrix)
   const copyTableToGoogleSheets = async (includeCategories: boolean) => {
     try {
-      const lines: string[] = [];
-
-      // Row 1: Category Row (if requested)
-      if (includeCategories) {
-        const catRow: string[] = ['', '']; // Col A (NO) & Col B (NAMA PASIEN) are blank in category row
-        EXACT_88_EXCEL_CATEGORIES.forEach((cat) => {
-          cat.penyakit.forEach((_, pIdx) => {
-            if (pIdx === 0) {
-              catRow.push(cat.kategori);
-            } else {
-              catRow.push('');
-            }
-          });
-        });
-        catRow.push('TOTAL');
-        lines.push(catRow.join('\t'));
-      }
-
-      // Row 2: Header Row (NO \t NAMA PASIEN - BULAN TAHUN \t 88 diseases \t TOTAL)
-      const headerRow: string[] = ['NO', headerNamaPasien];
-      EXACT_88_DISEASES.forEach((d) => {
-        headerRow.push(d.penyakit);
+      const tsvContent = buildMonthlyRecapTsv({
+        includeCategories,
+        headerNamaPasien,
+        categories: EXACT_88_EXCEL_CATEGORIES,
+        diseases: EXACT_88_DISEASES,
+        patients: fullPatientMatrix,
+        totalsKasusPerPenyakit,
+        pasienUnikPerPenyakit,
+        grandTotalSemuaKasus,
+        totalUniquePatientsMonth,
       });
-      headerRow.push('TOTAL');
-      lines.push(headerRow.join('\t'));
-
-      // Data Rows: 1 Row per Patient (full month)
-      fullPatientMatrix.forEach((p, idx) => {
-        const row: (string | number)[] = [idx + 1, p.nama];
-        EXACT_88_DISEASES.forEach((d) => {
-          const val = p.counts[d.penyakit] || 0;
-          row.push(val);
-        });
-        row.push(p.totalSemuaKasus);
-        lines.push(row.join('\t'));
-      });
-
-      // Bottom Row: TOTAL KASUS
-      const totalRow: (string | number)[] = ['', 'TOTAL KASUS'];
-      EXACT_88_DISEASES.forEach((d) => {
-        totalRow.push(totalsKasusPerPenyakit[d.penyakit] || 0);
-      });
-      totalRow.push(grandTotalSemuaKasus);
-      lines.push(totalRow.join('\t'));
-
-      // Second Bottom Row: PASIEN UNIK
-      const unikRow: (string | number)[] = ['', 'PASIEN UNIK'];
-      EXACT_88_DISEASES.forEach((d) => {
-        unikRow.push(pasienUnikPerPenyakit[d.penyakit] || 0);
-      });
-      unikRow.push(totalUniquePatientsMonth);
-      lines.push(unikRow.join('\t'));
-
-      const tsvContent = lines.join('\r\n');
 
       const copied = await copyToClipboard(tsvContent);
       if (copied) {
@@ -460,190 +469,198 @@ export default function MonthlyRecap() {
 
   return (
     <div className="space-y-6">
-      {/* Top Banner & Copy / Export Actions */}
-      <div className="bg-white dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-800 p-4 shadow-xs">
-        <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4">
-          <div>
-            <div className="flex items-center gap-2">
-              <FileSpreadsheet className="w-5 h-5 text-teal-700 dark:text-teal-400" />
-              <h2 className="text-base font-bold text-slate-900 dark:text-white">
-                Rekapitulasi Penyakit Rawat Jalan (Sheet REKAP_BULANAN)
-              </h2>
-            </div>
-            <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-              Tepat 14 Kategori & 88 Kolom Penyakit (perhitungan unik: kunjungan sakit berulang pada penyakit yang sama tetap ditulis 1). Siap disalin ke Google Sheets.
-            </p>
-          </div>
-
-          <div className="flex flex-wrap items-center gap-2">
-            {/* Month / Year navigator */}
-            <div className="flex items-center bg-slate-100 dark:bg-slate-800 rounded-lg p-0.5 border border-slate-200 dark:border-slate-700">
-              <button
-                type="button"
-                onClick={() => {
-                  if (selectedMonth === 1) {
-                    setSelectedMonth(12);
-                    setSelectedYear((y) => y - 1);
-                  } else {
-                    setSelectedMonth((m) => m - 1);
-                  }
-                }}
-                className="p-1.5 hover:bg-white dark:hover:bg-slate-700 rounded text-slate-600 dark:text-slate-300"
-                title="Bulan sebelumnya"
-              >
-                <ChevronLeft className="w-4 h-4" />
-              </button>
-              <span className="px-3 text-xs font-bold text-slate-800 dark:text-slate-200 whitespace-nowrap">
-                {periodeLabel}
-              </span>
-              <button
-                type="button"
-                onClick={() => {
-                  if (selectedMonth === 12) {
-                    setSelectedMonth(1);
-                    setSelectedYear((y) => y + 1);
-                  } else {
-                    setSelectedMonth((m) => m + 1);
-                  }
-                }}
-                className="p-1.5 hover:bg-white dark:hover:bg-slate-700 rounded text-slate-600 dark:text-slate-300"
-                title="Bulan berikutnya"
-              >
-                <ChevronRight className="w-4 h-4" />
-              </button>
-            </div>
-
-            {/* View Mode Toggle */}
-            <div className="flex items-center bg-slate-100 dark:bg-slate-800 rounded-lg p-0.5 border border-slate-200 dark:border-slate-700 text-xs">
-              <button
-                type="button"
-                onClick={() => setDisplayMode('pure_excel')}
-                className={`px-2.5 py-1 rounded-md font-medium transition-colors ${
-                  displayMode === 'pure_excel'
-                    ? 'bg-teal-700 text-white shadow-xs font-bold'
-                    : 'text-slate-600 dark:text-slate-400 hover:text-slate-900'
-                }`}
-                title="Kolom A & B murni sesuai Excel untuk copy-paste langsung"
-              >
-                Format Persis Excel
-              </button>
-              <button
-                type="button"
-                onClick={() => setDisplayMode('detailed')}
-                className={`px-2.5 py-1 rounded-md font-medium transition-colors ${
-                  displayMode === 'detailed'
-                    ? 'bg-white dark:bg-slate-700 text-teal-800 dark:text-teal-300 shadow-xs font-bold'
-                    : 'text-slate-600 dark:text-slate-400 hover:text-slate-900'
-                }`}
-                title="Tampilkan juga kolom Kamar & Jumlah Kunjungan Pasien"
-              >
-                + Kamar & Kunjungan
-              </button>
-            </div>
-
-            {/* 1-CLICK COPY BUTTON FOR GOOGLE SHEETS */}
-            <button
-              type="button"
-              onClick={() => copyTableToGoogleSheets(true)}
-              className="px-3.5 py-1.5 bg-emerald-700 hover:bg-emerald-800 text-white text-xs font-bold rounded-lg flex items-center gap-1.5 transition-colors shadow-xs"
-              title="Salin seluruh tabel beserta header kategori untuk di-paste di Google Sheets"
-            >
-              {copySuccess ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
-              <span>{copySuccess ? 'Tersalin ke Clipboard!' : 'Salin untuk Google Sheet'}</span>
-            </button>
-
-            {/* Export to Excel */}
+      <PageHeader
+        eyebrow="Analisis & Laporan"
+        title="Rekapitulasi Penyakit Rawat Jalan"
+        description="Matriks 14 kategori dan 88 kolom penyakit dengan perhitungan unik per pasien per bulan (Sheet REKAP_BULANAN)."
+        meta={
+          <span className="font-mono">
+            Periode {periodeLabel} · {totalUniquePatientsMonth} pasien unik
+          </span>
+        }
+        actions={
+          <>
             <button
               type="button"
               onClick={handleExportExcel}
-              className="px-3 py-1.5 bg-slate-100 hover:bg-slate-200 dark:bg-slate-800 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 text-xs font-semibold rounded-lg flex items-center gap-1.5 transition-colors border border-slate-300 dark:border-slate-700"
+              className="px-3 py-1.5 bg-white hover:bg-slate-50 dark:bg-slate-800 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 text-xs font-medium rounded-lg inline-flex items-center gap-1.5 transition-colors border border-slate-200 dark:border-slate-700"
             >
-              <Download className="w-3.5 h-3.5" />
+              <Download className="w-3.5 h-3.5 text-slate-500" />
               <span>Unduh .xlsx</span>
             </button>
-          </div>
-        </div>
 
-        {/* Copy instructions toast / banner */}
-        {copySuccess && (
-          <div className="mt-3 p-3 rounded-lg bg-emerald-50 dark:bg-emerald-950/40 border border-emerald-300 dark:border-emerald-800 text-emerald-900 dark:text-emerald-200 text-xs flex items-center justify-between">
-            <div className="flex items-center gap-2">
-              <Check className="w-4 h-4 text-emerald-600" />
-              <span>
-                <strong>Tabel berhasil disalin ({copySuccess})!</strong> Buka dokumen Google Sheets Anda, klik sel{' '}
-                <strong>A1</strong> (atau sel awal), lalu tekan <strong>Ctrl + V</strong> (atau Cmd + V di Mac).
-                Seluruh 88 kolom dan baris pasien akan tertata otomatis.
-              </span>
-            </div>
             <button
               type="button"
-              onClick={() => setCopySuccess(null)}
-              className="text-xs text-emerald-700 hover:underline font-semibold"
+              onClick={() => copyTableToGoogleSheets(true)}
+              className="px-3.5 py-1.5 bg-teal-700 hover:bg-teal-800 text-white text-xs font-semibold rounded-lg inline-flex items-center gap-1.5 transition-colors"
+              title="Salin seluruh tabel beserta header kategori untuk di-paste di Google Sheets"
             >
-              Tutup
+              {copySuccess ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
+              <span>{copySuccess ? 'Tersalin!' : 'Salin untuk Google Sheet'}</span>
             </button>
+          </>
+        }
+        toolbar={
+          <div className="space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div className="flex flex-wrap items-center gap-2">
+                <div className="flex items-center bg-slate-100 dark:bg-slate-800 rounded-lg p-0.5 border border-slate-200 dark:border-slate-700">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      if (selectedMonth === 1) {
+                        setSelectedMonth(12);
+                        setSelectedYear((y) => y - 1);
+                      } else {
+                        setSelectedMonth((m) => m - 1);
+                      }
+                    }}
+                    className="p-1.5 hover:bg-white dark:hover:bg-slate-700 rounded text-slate-600 dark:text-slate-300"
+                    title="Bulan sebelumnya"
+                  >
+                    <ChevronLeft className="w-4 h-4" />
+                  </button>
+                  <span className="px-3 text-xs font-semibold text-slate-800 dark:text-slate-200 whitespace-nowrap">
+                    {monthName}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      if (selectedMonth === 12) {
+                        setSelectedMonth(1);
+                        setSelectedYear((y) => y + 1);
+                      } else {
+                        setSelectedMonth((m) => m + 1);
+                      }
+                    }}
+                    className="p-1.5 hover:bg-white dark:hover:bg-slate-700 rounded text-slate-600 dark:text-slate-300"
+                    title="Bulan berikutnya"
+                  >
+                    <ChevronRight className="w-4 h-4" />
+                  </button>
+                </div>
+                <select
+                  aria-label="Pilih tahun rekap"
+                  value={selectedYear}
+                  onChange={(e) => setSelectedYear(Number(e.target.value))}
+                  className="px-2.5 py-1.5 text-xs font-semibold font-mono tabular-nums bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-lg text-slate-800 dark:text-slate-200 focus:outline-none"
+                >
+                  {yearOptions.map((y) => (
+                    <option key={y} value={y}>
+                      {y}{store.hasArchivedDataForYear(y) ? ' (Arsip)' : ''}
+                    </option>
+                  ))}
+                </select>
+              </div>
+
+              <div className="flex items-center bg-slate-100 dark:bg-slate-800 rounded-lg p-0.5 border border-slate-200 dark:border-slate-700 text-xs">
+                <button
+                  type="button"
+                  onClick={() => setDisplayMode('pure_excel')}
+                  className={`px-2.5 py-1 rounded-md font-medium transition-colors ${
+                    displayMode === 'pure_excel'
+                      ? 'bg-white dark:bg-slate-900 text-teal-700 dark:text-teal-300 shadow-2xs font-semibold'
+                      : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
+                  }`}
+                  title="Kolom A & B murni sesuai Excel untuk copy-paste langsung"
+                >
+                  Format Persis Excel
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setDisplayMode('detailed')}
+                  className={`px-2.5 py-1 rounded-md font-medium transition-colors ${
+                    displayMode === 'detailed'
+                      ? 'bg-white dark:bg-slate-900 text-teal-700 dark:text-teal-300 shadow-2xs font-semibold'
+                      : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
+                  }`}
+                  title="Tampilkan juga kolom Kamar & Jumlah Kunjungan Pasien"
+                >
+                  + Kamar &amp; Kunjungan
+                </button>
+              </div>
+            </div>
+
+            {copySuccess && (
+              <div className="p-2.5 rounded-lg bg-emerald-50 dark:bg-emerald-950/40 border border-emerald-200 dark:border-emerald-800 text-emerald-900 dark:text-emerald-200 text-xs flex items-center justify-between gap-2">
+                <div className="flex items-center gap-2">
+                  <Check className="w-4 h-4 text-emerald-600 shrink-0" />
+                  <span>
+                    Tabel disalin ({copySuccess}). Tempel pada sel <strong>A1</strong> di Google Sheets dengan{' '}
+                    <strong>Ctrl+V</strong>.
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setCopySuccess(null)}
+                  className="text-xs text-emerald-700 hover:underline font-semibold shrink-0"
+                >
+                  Tutup
+                </button>
+              </div>
+            )}
+
+            {(yearHasArchive || isLoadingArchive) && (
+              <div className="p-2.5 rounded-lg bg-indigo-50/70 dark:bg-indigo-950/30 border border-indigo-200 dark:border-indigo-900/60 text-indigo-900 dark:text-indigo-200 text-xs flex items-center gap-2">
+                <Archive className="w-4 h-4 text-indigo-600 dark:text-indigo-400 shrink-0" />
+                <span>
+                  {isLoadingArchive
+                    ? `Memuat data kunjungan arsip tahun ${selectedYear}...`
+                    : `Menampilkan rekap tahun ${selectedYear} termasuk data kunjungan yang sudah diarsipkan.`}
+                </span>
+              </div>
+            )}
+
+            <div className="text-[11px] text-slate-500 dark:text-slate-400 flex flex-wrap items-center gap-x-3 gap-y-1">
+              <span className="inline-flex items-center gap-1 font-medium text-slate-700 dark:text-slate-300">
+                <Info className="w-3.5 h-3.5 text-teal-600 dark:text-teal-400" />
+                Struktur salin:
+              </span>
+              <span>Kolom A: NO · Kolom B: {headerNamaPasien} · C–CI: 88 Penyakit · CJ: TOTAL</span>
+              <span className="text-teal-700 dark:text-teal-400">
+                · Kunjungan berulang pada penyakit yang sama dalam 1 bulan tetap dihitung 1
+              </span>
+            </div>
           </div>
-        )}
+        }
+      />
 
-        {/* Definitions & Google Sheets guide */}
-        <div className="mt-3 p-2.5 rounded-lg bg-teal-50/60 dark:bg-teal-950/20 border border-teal-200 dark:border-teal-900/40 text-[11px] text-teal-900 dark:text-teal-200 flex flex-wrap items-center gap-x-4 gap-y-1">
-          <div className="flex items-center gap-1 font-semibold">
-            <Info className="w-3.5 h-3.5 text-teal-700" />
-            <span>Petunjuk Copy Paste:</span>
-          </div>
-          <span>• Kolom A: <strong>NO</strong></span>
-          <span>• Kolom B: <strong>{headerNamaPasien}</strong></span>
-          <span>• Kolom C s/d CI: <strong>88 Penyakit dalam 14 Kategori</strong></span>
-          <span>• Kolom CJ: <strong>TOTAL</strong></span>
-          <span className="text-emerald-700 dark:text-emerald-400 font-semibold">
-            ✓ Hitung unik per pasien: sakit berulang (&gt;1x) pada penyakit yang sama tetap ditulis 1
-          </span>
-        </div>
-      </div>
-
-      {/* Summary KPI Cards */}
-      <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
-        <div className="p-3.5 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 shadow-xs">
-          <span className="text-[11px] font-bold uppercase text-teal-700 dark:text-teal-400 block">
-            Pasien Unik ({monthName})
-          </span>
-          <span className="text-xl font-bold font-mono tabular-nums text-slate-900 dark:text-white mt-1 block">
-            {totalUniquePatientsMonth} Orang
-          </span>
-          <span className="text-[10px] text-slate-400 mt-0.5 block">Jumlah baris pasien unik</span>
-        </div>
-
-        <div className="p-3.5 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 shadow-xs">
-          <span className="text-[11px] font-bold uppercase text-slate-500 block">
-            Total Kunjungan
-          </span>
-          <span className="text-xl font-bold font-mono tabular-nums text-slate-900 dark:text-white mt-1 block">
-            {totalKunjunganSemua} Kedatangan
-          </span>
-          <span className="text-[10px] text-slate-400 mt-0.5 block">Total baris input harian</span>
-        </div>
-
-        <div className="p-3.5 rounded-xl bg-rose-50/70 dark:bg-rose-950/30 border border-rose-200 dark:border-rose-900/50 shadow-xs">
-          <span className="text-[11px] font-bold uppercase text-rose-700 dark:text-rose-400 block flex items-center gap-1">
-            <Shield className="w-3.5 h-3.5" />
-            <span>Kasus Menular (Unik)</span>
-          </span>
-          <span className="text-xl font-bold font-mono tabular-nums text-rose-800 dark:text-rose-300 mt-1 block">
-            {totalKasusMenular} Kasus
-          </span>
-          <span className="text-[10px] text-rose-600/80 dark:text-rose-400 mt-0.5 block">Maks. 1 per penyakit per pasien</span>
-        </div>
-
-        <div className="p-3.5 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 shadow-xs">
-          <span className="text-[11px] font-bold uppercase text-slate-500 block">
-            Total Penyakit Unik
-          </span>
-          <span className="text-xl font-bold font-mono tabular-nums text-teal-800 dark:text-teal-300 mt-1 block">
-            {grandTotalSemuaKasus} Kasus
-          </span>
-          <span className="text-[10px] text-slate-400 mt-0.5 block">Jumlah seluruh sel bernilai 1</span>
-        </div>
-      </div>
+      <KpiStrip
+        columns={4}
+        items={[
+          {
+            id: 'unik',
+            label: `Pasien unik (${monthName})`,
+            value: totalUniquePatientsMonth,
+            unit: 'orang',
+            tone: 'teal',
+            hint: '1 baris per pasien unik',
+          },
+          {
+            id: 'kunjungan',
+            label: 'Total kunjungan',
+            value: totalKunjunganSemua,
+            unit: 'kedatangan',
+            hint: 'Total baris input harian',
+          },
+          {
+            id: 'menular',
+            label: 'Kasus menular (unik)',
+            value: totalKasusMenular,
+            unit: 'kasus',
+            tone: totalKasusMenular > 0 ? 'rose' : 'default',
+            icon: <Shield className="w-4 h-4 text-rose-600 dark:text-rose-400" />,
+            hint: 'Maks. 1 per penyakit per pasien',
+          },
+          {
+            id: 'total-kasus',
+            label: 'Total penyakit unik',
+            value: grandTotalSemuaKasus,
+            unit: 'kasus',
+            hint: 'Jumlah sel bernilai 1',
+          },
+        ]}
+      />
 
       {/* MATRIX SPREADSHEET TABLE WITH FROZEN HEADERS & COLUMNS */}
       <div className="bg-white dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-800 shadow-xs overflow-hidden">
@@ -743,8 +760,8 @@ export default function MonthlyRecap() {
                     title={`${d.penyakit} (${d.kategori} - ${d.jenis})`}
                   >
                     <div className="font-semibold">{d.penyakit}</div>
-                    <div className="text-[9px] font-normal text-slate-400">
-                      {d.jenis === 'Menular' ? '⚡ Menular' : 'Tdk Menular'}
+                    <div className="text-[9px] font-normal text-slate-500 dark:text-slate-400">
+                      {d.jenis === 'Menular' ? 'Menular' : 'Tdk Menular'}
                     </div>
                   </th>
                 ))}
@@ -799,14 +816,14 @@ export default function MonthlyRecap() {
                               : 'text-slate-300 dark:text-slate-700'
                           }`}
                         >
-                          {count > 0 ? count : 0}
+                          {count > 0 ? count : ''}
                         </td>
                       );
                     })}
 
                     {/* Total Kasus Pasien */}
                     <td className="py-1.5 px-2 text-center font-bold text-teal-800 dark:text-teal-300 bg-teal-50/40 dark:bg-teal-950/20">
-                      {p.totalSemuaKasus}
+                      {p.totalSemuaKasus > 0 ? p.totalSemuaKasus : ''}
                     </td>
                   </tr>
                 ))
@@ -856,13 +873,13 @@ export default function MonthlyRecap() {
                             : 'text-slate-400'
                         }`}
                       >
-                        {totalKasus}
+                        {totalKasus > 0 ? totalKasus : ''}
                       </td>
                     );
                   })}
 
                   <td className="py-2 px-2 text-center font-extrabold text-teal-800 dark:text-teal-200 bg-teal-100/80 dark:bg-teal-950/60 text-xs">
-                    {grandTotalSemuaKasus}
+                    {grandTotalSemuaKasus > 0 ? grandTotalSemuaKasus : ''}
                   </td>
                 </tr>
 
@@ -891,7 +908,7 @@ export default function MonthlyRecap() {
                         key={`unik_${d.penyakit}_${dIdx}`}
                         className="py-1.5 px-2 text-center text-[11px] font-semibold border-r border-slate-200 dark:border-slate-700"
                       >
-                        {pasienCount > 0 ? pasienCount : 0}
+                        {pasienCount > 0 ? pasienCount : ''}
                       </td>
                     );
                   })}
